@@ -3,6 +3,7 @@ import { test, expect, type Page, type BrowserContext } from '@playwright/test';
 declare global {
   interface Window {
     __testPeerConnections?: RTCPeerConnection[];
+    __openingDealDropped?: boolean;
   }
 }
 
@@ -86,6 +87,47 @@ test.describe('In-place WebRTC reconnection', () => {
     await guestContext.setOffline(false).catch(() => {});
     await hostContext.close();
     await guestContext.close();
+  });
+
+  test('recovers when the first connection closes before the guest receives the deal', async () => {
+    await trackPeerConnections(hostPage);
+    await hostPage.addInitScript(() => {
+      const send = RTCDataChannel.prototype.send;
+      RTCDataChannel.prototype.send = function (
+        this: RTCDataChannel,
+        data: string | Blob | ArrayBuffer | ArrayBufferView,
+      ) {
+        if (
+          !window.__openingDealDropped &&
+          typeof data === 'string' &&
+          JSON.parse(data).type === 'sync-seed'
+        ) {
+          window.__openingDealDropped = true;
+          queueMicrotask(() => {
+            for (const pc of window.__testPeerConnections ?? []) pc.close();
+          });
+          return;
+        }
+        Reflect.apply(send, this, [data]);
+      };
+    });
+
+    await hostPage.goto('/?seed=reconnect-e2e-1');
+    await hostPage.getByTestId('create-room').click();
+    const roomCode = (await hostPage.getByTestId('room-code').innerText()).trim();
+    await guestPage.goto(`/?join=${roomCode}`);
+    await expect.poll(() => hostPage.evaluate(() => window.__openingDealDropped)).toBe(true);
+
+    // Neither player clicks Retry or creates a second room.
+    await expect(guestPage.getByTestId('bid-take')).toBeVisible({ timeout: 20_000 });
+    await expect(hostPage.getByTestId('reconnecting-banner')).toHaveCount(0);
+    await expect.poll(() => hostPage.evaluate(
+      () => window.__testPeerConnections?.length ?? 0,
+    )).toBeGreaterThan(1);
+
+    await guestPage.getByTestId('bid-take').click();
+    await playOneFastTrick(hostPage, guestPage);
+    await expectTrickResolved(hostPage, guestPage, 1);
   });
 
   test('recovers mid-game in place after guest loses WebRTC and signaling connectivity', async () => {

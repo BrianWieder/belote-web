@@ -152,10 +152,10 @@ export function setupSignaling(io: Server): void {
 
     socket.on(
       'peer-connected',
-      (payload: unknown, callback?: (res: { ok: boolean }) => void) => {
-        const respond = (ok: boolean) => {
+      (payload: unknown, callback?: (res: { ok: boolean; openingSupported?: true }) => void) => {
+        const respond = (ok: boolean, reserveOpening = false) => {
           if (typeof callback === 'function') {
-            callback({ ok });
+            callback(reserveOpening ? { ok, openingSupported: true } : { ok });
           }
         };
 
@@ -169,7 +169,7 @@ export function setupSignaling(io: Server): void {
           return;
         }
         if (typeof payload === 'object' && payload !== null && !Array.isArray(payload)) {
-          const obj = payload as { code?: unknown; negotiationId?: unknown };
+          const obj = payload as { code?: unknown; negotiationId?: unknown; reserveOpening?: unknown };
           const normalizedCode = normalizeRoomCode(obj.code);
           if (!normalizedCode) {
             respond(false);
@@ -179,7 +179,11 @@ export function setupSignaling(io: Server): void {
             typeof obj.negotiationId === 'number' && Number.isInteger(obj.negotiationId)
               ? obj.negotiationId
               : undefined;
-          respond(markNegotiationComplete(normalizedCode, socket.id, negotiationId));
+          const reserveOpening = obj.reserveOpening === true;
+          respond(
+            markNegotiationComplete(normalizedCode, socket.id, negotiationId, reserveOpening),
+            reserveOpening,
+          );
           return;
         }
         respond(false);
