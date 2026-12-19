@@ -4,12 +4,15 @@ import { cardToString, DEFAULT_MATCH_OPTIONS } from '../../game/types';
 import { getPlayableCards } from '../../game/validation';
 import {
   SAVED_GAME_STORAGE_KEY,
+  SAVED_BOT_GAME_STORAGE_KEY,
   clearSavedGame,
   describeSavedPhase,
   formatSavedAt,
   isValidGameState,
   isValidResumableGameState,
   loadSavedGame,
+  loadSavedBotGame,
+  saveBotGame,
   saveHostGame,
 } from '../savedGame';
 
@@ -66,6 +69,29 @@ describe('savedGame persistence', () => {
     saveHostGame(finished, storage);
     expect(loadSavedGame(storage)).toBeNull();
     expect(storage.getItem(SAVED_GAME_STORAGE_KEY)).toBeNull();
+  });
+
+  it('keeps solo difficulty and custom rules in a separate save slot', () => {
+    const storage = createMemoryStorage();
+    const host = createInitialState('host-save', 0);
+    const solo = createInitialState('solo-save', 1, { targetScore: 500, capotEnabled: true });
+    saveHostGame(host, storage);
+    saveBotGame(solo, 'casual', storage);
+
+    expect(loadSavedBotGame(storage)).toMatchObject({ difficulty: 'casual', gameState: solo });
+
+    saveBotGame({ ...solo, seed: 'older-solo-save', phase: 'game-over' }, 'smart', storage);
+    expect(loadSavedBotGame(storage)?.gameState.seed).toBe(solo.seed);
+    saveBotGame({ ...solo, phase: 'game-over' }, 'casual', storage);
+    expect(loadSavedBotGame(storage)).toBeNull();
+    expect(loadSavedGame(storage)?.gameState).toEqual(host);
+
+    storage.setItem(SAVED_BOT_GAME_STORAGE_KEY, JSON.stringify({
+      version: 1, savedAt: Date.now(), gameState: solo, difficulty: 'unknown',
+    }));
+    expect(loadSavedBotGame(storage)).toBeNull();
+    expect(storage.getItem(SAVED_BOT_GAME_STORAGE_KEY)).toBeNull();
+    expect(loadSavedGame(storage)?.gameState).toEqual(host);
   });
 
   it('discards corrupted JSON or mismatched version safely', () => {

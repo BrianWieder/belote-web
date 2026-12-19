@@ -97,6 +97,8 @@ import {
   leaveRoom,
   resolveServerUrl,
   getSocket,
+  MATCH_VERSION,
+  SignalingVersionError,
   resetSignalingSocketForTests,
 } from '../signaling';
 
@@ -198,8 +200,8 @@ describe('signaling', () => {
     expect(sock.listenerCount('disconnect')).toBe(1);
     const payload = sock.emitted[0].args[0] as { attemptId: string };
     expect(payload.attemptId).toBeTruthy();
-    const ack = sock.emitted[0].args[1] as (data: { code: string; reconnectToken: string }) => void;
-    ack({ code: 'ABCD', reconnectToken: 'tok-host' });
+    const ack = sock.emitted[0].args[1] as (data: unknown) => void;
+    ack({ code: 'ABCD', reconnectToken: 'tok-host', matchVersion: MATCH_VERSION });
 
     await expect(promise).resolves.toEqual({ code: 'ABCD', reconnectToken: 'tok-host' });
     expect(sock.listenerCount('disconnect')).toBe(0);
@@ -222,17 +224,14 @@ describe('signaling', () => {
     // Overlapping createRoom B supersedes timed-out createRoom A -> A emits no leave-room
     const firstOverlap = createRoom(250);
     const secondOverlap = createRoom(1_000);
-    const secondAck = sock.emitted[sock.emitted.length - 1].args[1] as (data: {
-      code: string;
-      reconnectToken: string;
-    }) => void;
+    const secondAck = sock.emitted[sock.emitted.length - 1].args[1] as (data: unknown) => void;
 
     const beforeFirstTimeout = sock.emitted.length;
     vi.advanceTimersByTime(250);
     await expect(firstOverlap).rejects.toThrow('Creating room timed out');
     expect(sock.emitted.slice(beforeFirstTimeout)).toEqual([]);
 
-    secondAck({ code: 'NEW1', reconnectToken: 'tok-new1' });
+    secondAck({ code: 'NEW1', reconnectToken: 'tok-new1', matchVersion: MATCH_VERSION });
     await expect(secondOverlap).resolves.toEqual({ code: 'NEW1', reconnectToken: 'tok-new1' });
   });
 
@@ -254,6 +253,33 @@ describe('signaling', () => {
 
     await expect(promise).rejects.toThrow('Unable to create room. Server is at capacity.');
     expect(sock.listenerCount('disconnect')).toBe(0);
+  });
+
+  it('cleans up provisional seats when an old signaling server does not confirm the match version', async () => {
+    const sock = getSocket() as unknown as MockSocket;
+    sock.connected = true;
+
+    const creating = createRoom();
+    const createRequest = sock.emitted.at(-1)!;
+    const createPayload = createRequest.args[0] as { attemptId: string; matchVersion: number };
+    expect(createPayload.matchVersion).toBe(MATCH_VERSION);
+    const createAck = createRequest.args[1] as (data: unknown) => void;
+    createAck({ code: 'ABCD', reconnectToken: 'host-token' });
+    await expect(creating).rejects.toBeInstanceOf(SignalingVersionError);
+    expect(sock.emitted.at(-1)).toEqual({
+      event: 'leave-room', args: [{ createAttemptId: createPayload.attemptId }],
+    });
+
+    const joining = joinRoom('ABCD');
+    const joinRequest = sock.emitted.at(-1)!;
+    const joinPayload = joinRequest.args[0] as { attemptId: string; matchVersion: number };
+    expect(joinPayload.matchVersion).toBe(MATCH_VERSION);
+    const joinAck = joinRequest.args[1] as (data: unknown) => void;
+    joinAck({ success: true, reconnectToken: 'guest-token' });
+    await expect(joining).rejects.toBeInstanceOf(SignalingVersionError);
+    expect(sock.emitted.at(-1)).toEqual({
+      event: 'cancel-join', args: [{ code: 'ABCD', attemptId: joinPayload.attemptId }],
+    });
   });
 
   it('joinRoom scopes cancel-join to the timed-out attempt, ignores late acks after retry, and confirms timely joins', async () => {
@@ -289,9 +315,9 @@ describe('signaling', () => {
     const payloadB = emitB.args[0] as { code: string; attemptId: string };
     expect(payloadB.attemptId).not.toBe(payloadA.attemptId);
 
-    const ackB = emitB.args[1] as (data: { success: boolean; reconnectToken: string }) => void;
+    const ackB = emitB.args[1] as (data: unknown) => void;
     const beforeAckB = sock.emitted.length;
-    ackB({ success: true, reconnectToken: 'tok-guest-b' });
+    ackB({ success: true, reconnectToken: 'tok-guest-b', matchVersion: MATCH_VERSION });
 
     await expect(joinedB).resolves.toEqual({ success: true, reconnectToken: 'tok-guest-b' });
     expect(sock.emitted.slice(beforeAckB)).toEqual([
@@ -506,12 +532,12 @@ describe('signaling', () => {
     const joinPromise = joinRoom('ABCD', 5_000, () => current);
     const joinEmit = sock.emitted[sock.emitted.length - 1];
     const joinPayload = joinEmit.args[0] as { code: string; attemptId: string };
-    const ack = joinEmit.args[1] as (data: { success: boolean; reconnectToken?: string }) => void;
+    const ack = joinEmit.args[1] as (data: unknown) => void;
 
     // Session moves on before ACK arrives
     current = false;
     const beforeAck = sock.emitted.length;
-    ack({ success: true, reconnectToken: 'stale-tok' });
+    ack({ success: true, reconnectToken: 'stale-tok', matchVersion: MATCH_VERSION });
     await joinPromise;
 
     expect(sock.emitted.slice(beforeAck)).toEqual([

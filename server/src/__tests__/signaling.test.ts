@@ -216,6 +216,35 @@ describe('signaling', () => {
     }
   });
 
+  it('refuses mismatched and legacy clients before filling a versioned room', () => {
+    const host = new MockSocket('host-1');
+    const guest = new MockSocket('guest-1');
+    io.connect(host);
+    io.connect(guest);
+
+    let code = '';
+    host.trigger('create-room', { matchVersion: 2 }, (res: { code: string; matchVersion: number }) => {
+      code = res.code;
+      assert.equal(res.matchVersion, 2);
+    });
+
+    for (const request of [code, { code, matchVersion: 1 }]) {
+      guest.trigger('join-room', request, (res: { success: boolean; error: string }) => {
+        assert.equal(res.success, false);
+        assert.match(res.error, /both players should refresh/i);
+      });
+      assert.equal(getRoom(code)?.guestSocketId, null);
+      assert.equal(guest.joinedRooms.has(code), false);
+      assert.equal(io.emitted.some(({ event }) => event === 'peer-joined'), false);
+    }
+
+    guest.trigger('join-room', { code, matchVersion: 2 }, (res: { success: boolean; matchVersion: number }) => {
+      assert.equal(res.success, true);
+      assert.equal(res.matchVersion, 2);
+    });
+    assert.equal(getRoom(code)?.guestSocketId, guest.id);
+  });
+
   it('prevents a socket from joining its own room', () => {
     const host = new MockSocket('host-1');
     io.connect(host);

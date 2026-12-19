@@ -1,6 +1,6 @@
 # Belote Maniee
 
-A two-player Belote card game with real-time peer-to-peer gameplay. Players connect via a signaling server and play directly over WebRTC data channels.
+A two-player Belote card game. Play with a friend over WebRTC or practice solo against a Casual or Smart bot.
 
 ## Project Structure
 
@@ -36,15 +36,19 @@ cd server && npm run dev &
 cd client && npm run dev
 ```
 
-Open two browser tabs to `http://localhost:5173`. One player creates a room, the other joins with the 4-character code.
+Open `http://localhost:5173`:
+
+- **Play with a friend:** Create a table and share the invite link or 4-character room code. The host can resume a saved match on the same browser and share a new invite. For local testing, open a second tab or browser profile as the guest.
+- **Play solo:** Choose Casual or Smart and select **Play vs. Bot**. Solo play needs no signaling server. An unfinished solo match is saved separately from multiplayer and can be resumed on the same browser.
+- **Table rules:** Choose a target of 500, 1,000, or 1,500 points (default: 1,000). Enable optional Capot to award 252 points for winning all 16 tricks, plus 20 if the winner declared Belote and Rebelote.
 
 ## How It Works
 
-1. **Lobby** -- Host creates a room via the signaling server. Guest joins with the room code.
+1. **Lobby** -- The host creates a room via the signaling server. The guest joins with its invite link or code. Both browsers must use a compatible game version before the deal starts.
 2. **WebRTC Handshake** -- The signaling server relays ICE candidates and SDP offers/answers between peers via Socket.io.
 3. **Game Sync** -- The host generates a random seed and sends it to the guest. Both clients run the same deterministic game engine with the same seed, so cards are dealt identically.
 4. **Gameplay** -- Actions (bids, card plays) are applied locally and sent to the other player over the WebRTC data channel. No game state passes through the server after the initial handshake.
-5. **Scoring** -- First player to 1000 points wins. Rounds are scored with trick points, last trick bonus, belote bonus, and dedans (failed contract) penalties.
+5. **Scoring** -- The first player to reach the table's target score wins. Rounds are scored with trick points, the last-trick bonus, Belote, Dedans (failed contract), and optional Capot.
 
 ## Game Rules
 
@@ -53,7 +57,7 @@ Belote Maniee is a two-player French trick-taking card game using a 32-card deck
 - **Dealing**: 5 cards each, plus a face-up trump proposal card. After the bid is taken, each player is dealt up to 8 cards and a 4-slot tableau (face-down card with a face-up card on top).
 - **Bidding Round 1**: Players can "Take" (accept the face-up card's suit as trump) or "Pass". If the face-up card is a Jack, the non-dealer is forced to take.
 - **Bidding Round 2**: If both pass, players can choose a different suit as trump or pass again. If all pass again, the non-dealer is forced to take and picks any suit.
-- **Playing**: 16 tricks. Must follow suit; must trump if unable to follow; must overtrump if possible.
+- **Playing**: 16 tricks. Follow the led suit if possible. If you cannot follow a non-trump suit, play trump if possible. When trump is led, play a higher trump if you can.
 - **Trump card values**: J=20, 9=14, A=11, 10=10, K=4, Q=3
 - **Non-trump values**: A=11, 10=10, K=4, Q=3, J=2
 - **Belote**: Playing both King and Queen of trump (belote/rebelote) scores 20 bonus points, provided both are visible (in hand or face-up on the tableau) when the first is played and you win at least one trick
@@ -90,9 +94,20 @@ Belote Maniee is a two-player French trick-taking card game using a 32-card deck
 # Server unit tests
 (cd server && npm test)
 
-# E2E tests (full two-player game via Playwright)
+# Install the Playwright browsers once
+(cd client && npx playwright install --only-shell chromium)
+(cd client && npx playwright install webkit)
+
+# Chromium gameplay and reconnect tests, plus a Chromium ↔ WebKit match
 (cd client && npx playwright test)
+
+# Include the relay-only match (requires coturn's turnserver on PATH)
+(cd client && PLAYWRIGHT_TURN=1 npx playwright test)
 ```
+
+Playwright starts its own client and signaling server on ports 4173 and 3101. Set `PLAYWRIGHT_REUSE_SERVERS=1` locally to reuse servers already configured on those ports. CI retains an HTML report and Playwright traces for failures.
+
+When a change affects peer messages or deterministic game rules, bump `MATCH_VERSION` in `client/src/networking/signaling.ts`. Deploy the version-aware signaling server before deploying the client that requires it.
 
 ## Tech Stack
 

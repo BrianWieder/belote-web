@@ -2,11 +2,15 @@ import { useEffect, useRef, useState, type RefObject } from 'react';
 import { motion, useReducedMotion } from 'framer-motion';
 import { useGameStore } from '../store/gameStore';
 import {
+  clearSavedBotGame,
   clearSavedGame,
   describeSavedPhase,
   formatSavedAt,
+  loadSavedBotGame,
   loadSavedGame,
+  SAVED_BOT_GAME_STORAGE_KEY,
   SAVED_GAME_STORAGE_KEY,
+  type SavedBotGameSnapshot,
   type SavedGameSnapshot,
 } from '../store/savedGame';
 import { MAX_PLAYER_NAME_LENGTH } from '../store/playerName';
@@ -15,6 +19,7 @@ import {
   parseInviteCode,
   stripInviteParam,
 } from '../networking/inviteLink';
+import { SignalingVersionError } from '../networking/signaling';
 import { Card } from './Card';
 import { TARGET_SCORES, type Card as CardType, type GameState } from '../game/types';
 
@@ -26,6 +31,12 @@ function formatJoinError(err: unknown): string {
     return err.message;
   }
   return 'Could not join the table. Check the code and try again.';
+}
+
+function formatHostError(err: unknown): string {
+  return err instanceof SignalingVersionError
+    ? err.message
+    : 'Could not reach the signaling server. Check your connection and try again.';
 }
 
 interface LobbyProps {
@@ -44,6 +55,66 @@ const FAN_CARDS: { card: CardType; rotate: number; y: number; x: number }[] = [
   { card: { rank: 'Q', suit: 'diamonds' }, rotate: 14, y: 8, x: -10 },
 ];
 
+function SavedMatchCard({
+  snapshot,
+  disabled,
+  opening = false,
+  onResume,
+  onDiscard,
+}: {
+  snapshot: SavedGameSnapshot | SavedBotGameSnapshot;
+  disabled: boolean;
+  opening?: boolean;
+  onResume: () => void;
+  onDiscard: () => void;
+}) {
+  const { gameState, savedAt } = snapshot;
+  const solo = 'difficulty' in snapshot;
+  const gameId = solo ? 'bot-game' : 'game';
+  return (
+    <div
+      data-testid={`saved-${gameId}-card`}
+      className="mt-3.5 rounded-xl border border-[#d4a84b]/35 bg-[#d4a84b]/8 px-4 py-3 text-left"
+    >
+      <div className="flex items-center justify-between gap-2">
+        <div className="text-xs font-semibold text-[#e3ba62] flex items-center gap-1.5">
+          <span>{solo ? 'Saved solo game' : 'Saved game'}</span>
+          <span className="text-[#a4bba9]/70 font-normal">·</span>
+          <span className="text-[#a4bba9] font-normal">{formatSavedAt(savedAt)}</span>
+        </div>
+        <button
+          type="button"
+          data-testid={`discard-saved-${gameId}`}
+          aria-label={solo ? 'Discard saved solo game' : 'Discard saved game'}
+          onClick={onDiscard}
+          disabled={disabled}
+          className="text-xs text-[#a4bba9] hover:text-[#efe9dc] cursor-pointer transition-colors disabled:opacity-40"
+        >
+          Discard
+        </button>
+      </div>
+      <div className="mt-2 flex items-center justify-between gap-3">
+        <div className="text-xs sm:text-sm text-[#efe9dc] tabular-nums leading-snug">
+          <span>Round {gameState.roundScores.length + 1} · {gameState.gameScore[0]}–{gameState.gameScore[1]}</span>
+          <span className="text-[#a4bba9]">
+            {' '}· {describeSavedPhase(gameState)}
+            {solo && (snapshot.difficulty === 'smart' ? ' · Smart bot' : ' · Casual bot')}
+          </span>
+        </div>
+        <button
+          type="button"
+          data-testid={`resume-${gameId}`}
+          onClick={onResume}
+          disabled={disabled}
+          className="btn-slate rounded-lg border-[#d4a84b]/45 px-3.5 py-1.5 text-xs font-semibold text-[#e3ba62] shrink-0 cursor-pointer disabled:opacity-40"
+        >
+          {opening ? 'Opening…' : solo ? 'Resume solo' : 'Resume'}
+        </button>
+      </div>
+    </div>
+  );
+}
+
 export function Lobby({ peerActions }: LobbyProps) {
   const [initialInviteCode] = useState<string | null>(() =>
     parseInviteCode(window.location.search),
@@ -54,6 +125,7 @@ export function Lobby({ peerActions }: LobbyProps) {
   const [copyCodeStatus, setCopyCodeStatus] = useState<'idle' | 'copied' | 'failed'>('idle');
   const [copyLinkStatus, setCopyLinkStatus] = useState<'idle' | 'copied' | 'failed'>('idle');
   const [savedGame, setSavedGame] = useState<SavedGameSnapshot | null>(() => loadSavedGame());
+  const [savedBotGame, setSavedBotGame] = useState(() => loadSavedBotGame());
   const [rulesOpen, setRulesOpen] = useState(false);
   const prefersReducedMotion = useReducedMotion();
 
@@ -71,6 +143,7 @@ export function Lobby({ peerActions }: LobbyProps) {
   const botDifficulty = useGameStore((s) => s.botDifficulty);
   const setBotDifficulty = useGameStore((s) => s.setBotDifficulty);
   const startBotGame = useGameStore((s) => s.startBotGame);
+  const resumeBotGame = useGameStore((s) => s.resumeBotGame);
   const matchOptions = useGameStore((s) => s.matchOptions);
   const setMatchOptions = useGameStore((s) => s.setMatchOptions);
   const localPlayerName = useGameStore((s) => s.localPlayerName);
@@ -82,6 +155,9 @@ export function Lobby({ peerActions }: LobbyProps) {
     const handleStorage = (e: StorageEvent) => {
       if (e.key === null || e.key === SAVED_GAME_STORAGE_KEY) {
         setSavedGame(loadSavedGame());
+      }
+      if (e.key === null || e.key === SAVED_BOT_GAME_STORAGE_KEY) {
+        setSavedBotGame(loadSavedBotGame());
       }
     };
     window.addEventListener('storage', handleStorage);
@@ -165,14 +241,18 @@ export function Lobby({ peerActions }: LobbyProps) {
     cancelConnection();
   };
 
-  const handleStartBotGame = () => {
+  const enterBotGame = (snapshot?: SavedBotGameSnapshot) => {
     retryGenRef.current += 1;
     setLoadingAction(null);
     setError('');
     resetCopyFeedback();
     // Retire any pending multiplayer peer/signaling session before entering solo mode.
     cancelConnection();
-    startBotGame(botDifficulty);
+    if (snapshot) {
+      resumeBotGame(snapshot);
+    } else {
+      startBotGame(botDifficulty);
+    }
   };
 
   const handleCreate = async () => {
@@ -181,9 +261,9 @@ export function Lobby({ peerActions }: LobbyProps) {
     setError('');
     try {
       await hostGame();
-    } catch {
+    } catch (err) {
       if (retryGenRef.current === gen) {
-        setError('Could not reach the signaling server. Check your connection and try again.');
+        setError(formatHostError(err));
       }
     } finally {
       if (retryGenRef.current === gen) {
@@ -199,9 +279,9 @@ export function Lobby({ peerActions }: LobbyProps) {
     setError('');
     try {
       await resumeGame(savedGame.gameState);
-    } catch {
+    } catch (err) {
       if (retryGenRef.current === gen) {
-        setError('Could not reach the signaling server. Check your connection and try again.');
+        setError(formatHostError(err));
       }
     } finally {
       if (retryGenRef.current === gen) {
@@ -617,51 +697,13 @@ export function Lobby({ peerActions }: LobbyProps) {
           </div>
 
           {savedGame && (
-            <div
-              data-testid="saved-game-card"
-              className="mt-3.5 rounded-xl border border-[#d4a84b]/35 bg-[#d4a84b]/8 px-4 py-3 text-left"
-            >
-              <div className="flex items-center justify-between gap-2">
-                <div className="text-xs font-semibold text-[#e3ba62] flex items-center gap-1.5">
-                  <span>Saved game</span>
-                  <span className="text-[#a4bba9]/70 font-normal">·</span>
-                  <span className="text-[#a4bba9] font-normal">
-                    {formatSavedAt(savedGame.savedAt)}
-                  </span>
-                </div>
-                <button
-                  type="button"
-                  data-testid="discard-saved-game"
-                  aria-label="Discard saved game"
-                  onClick={handleDiscardSaved}
-                  disabled={loading}
-                  className="text-xs text-[#a4bba9] hover:text-[#efe9dc] cursor-pointer transition-colors disabled:opacity-40"
-                >
-                  Discard
-                </button>
-              </div>
-
-              <div className="mt-2 flex items-center justify-between gap-3">
-                <div className="text-xs sm:text-sm text-[#efe9dc] tabular-nums leading-snug">
-                  <span>
-                    Round {savedGame.gameState.roundScores.length + 1} ·{' '}
-                    {savedGame.gameState.gameScore[0]}–{savedGame.gameState.gameScore[1]}
-                  </span>
-                  <span className="text-[#a4bba9]">
-                    {' '}· {describeSavedPhase(savedGame.gameState)}
-                  </span>
-                </div>
-                <button
-                  type="button"
-                  data-testid="resume-game"
-                  onClick={handleResume}
-                  disabled={loading}
-                  className="btn-slate rounded-lg border-[#d4a84b]/45 px-3.5 py-1.5 text-xs font-semibold text-[#e3ba62] shrink-0 cursor-pointer disabled:opacity-40"
-                >
-                  {loadingAction === 'resume' ? 'Opening…' : 'Resume'}
-                </button>
-              </div>
-            </div>
+            <SavedMatchCard
+              snapshot={savedGame}
+              disabled={loading}
+              opening={loadingAction === 'resume'}
+              onResume={handleResume}
+              onDiscard={handleDiscardSaved}
+            />
           )}
 
           <div className="relative my-5 flex items-center">
@@ -751,13 +793,25 @@ export function Lobby({ peerActions }: LobbyProps) {
               id="play-vs-bot-button"
               data-testid="play-vs-bot"
               type="button"
-              onClick={handleStartBotGame}
+              onClick={() => enterBotGame()}
               disabled={loading}
               className="btn-slate flex-1 font-semibold text-sm sm:text-base py-3 px-4 rounded-xl border-[#d4a84b]/40 text-[#e3ba62] cursor-pointer disabled:opacity-40"
             >
-              Play vs. Bot
+              {savedBotGame ? 'New solo game' : 'Play vs. Bot'}
             </button>
           </div>
+
+          {savedBotGame && (
+            <SavedMatchCard
+              snapshot={savedBotGame}
+              disabled={loading}
+              onResume={() => enterBotGame(savedBotGame)}
+              onDiscard={() => {
+                clearSavedBotGame();
+                setSavedBotGame(null);
+              }}
+            />
+          )}
 
           {error && (
             <p

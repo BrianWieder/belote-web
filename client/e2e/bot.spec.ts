@@ -202,4 +202,30 @@ test.describe('Solo AI bot mode & local UX', () => {
       page.locator(`button[data-playable][data-testid="${targetTestId}"]`),
     ).toHaveCount(0);
   });
+
+  test('resumes a solo match after reload with its difficulty, rules, and played cards', async ({ page }) => {
+    await page.goto('/');
+    await page.getByTestId('table-rules-toggle').click();
+    await page.getByTestId('target-score-500').click();
+    await page.getByTestId('capot-toggle').click();
+    await page.getByTestId('bot-difficulty-casual').click();
+    await page.getByTestId('play-vs-bot').click();
+    await completeBiddingVsBot(page);
+
+    const playable = page.locator('button[data-playable]:not(:disabled)').first();
+    const cardId = (await playable.getAttribute('data-testid'))!;
+    const cardButton = page.locator(`button[data-testid="${cardId}"]`);
+    await playable.click();
+    await expect(cardButton).toHaveCount(0);
+
+    await page.reload();
+    await expect(page.getByTestId('saved-bot-game-card')).toContainText('Casual bot');
+    await page.getByTestId('resume-bot-game').click();
+    await expect(page.getByTestId('play-area')).toBeVisible();
+    await expect(cardButton).toHaveCount(0);
+    await expect(page.getByTestId('scoreboard')).toContainText('Bot (Casual)');
+    await expect(page.getByTestId('scoreboard')).toContainText('First to 500');
+    await page.getByTestId('open-rules').click();
+    await expect(page.getByTestId('rules-modal')).toContainText('Capot (252 pts)');
+  });
 });
