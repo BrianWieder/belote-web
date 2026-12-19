@@ -151,6 +151,7 @@ vi.mock('../../networking/signaling', () => ({
 
 import { usePeer } from '../usePeer';
 import { useGameStore } from '../../store/gameStore';
+import { createInitialState } from '../../game/engine';
 
 async function flushMicrotasks(): Promise<void> {
   for (let i = 0; i < 6; i++) {
@@ -284,6 +285,62 @@ describe('usePeer guest initial setup confirmation', () => {
     expect(mocks.confirmPeerConnected).toHaveBeenCalledWith('ABCD', 0);
     expect(useGameStore.getState().gameState).not.toBeNull();
     expect(useGameStore.getState().connectionStatus).toBe('connected');
+  });
+
+  it('requests and applies a full opening snapshot if the original deal never arrives', async () => {
+    vi.useFakeTimers();
+    try {
+      const api = usePeer();
+      await api.joinGame('ABCD');
+      mocks.peerConnected = true;
+      mocks.emitStatus('connected');
+
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(mocks.sendPeerMessage).toHaveBeenCalledWith({ type: 'resync-request' });
+      expect(useGameStore.getState().gameState).toBeNull();
+
+      const opening = createInitialState('opening-repair', 0);
+      mocks.emitMessage({ type: 'game-state', state: opening });
+      await flushMicrotasks();
+      expect(mocks.confirmPeerConnected).toHaveBeenCalledWith('ABCD', 0);
+      expect(useGameStore.getState().gameState).toEqual(opening);
+      expect(useGameStore.getState().connectionStatus).toBe('connected');
+
+      mocks.sendPeerMessage.mockClear();
+      await vi.advanceTimersByTimeAsync(2_000);
+      expect(mocks.sendPeerMessage).not.toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('keeps the joining screen and retries with the same seat when opening recovery times out', async () => {
+    vi.useFakeTimers();
+    try {
+      const api = usePeer();
+      await api.joinGame('ABCD');
+      mocks.rejoinRoom.mockResolvedValueOnce({ success: true, peerPresent: false });
+      mocks.emitStatus('disconnected');
+      await vi.advanceTimersByTimeAsync(18_000);
+
+      expect(useGameStore.getState().gameState).toBeNull();
+      expect(useGameStore.getState().connectionStatus).toBe('connecting');
+      expect(useGameStore.getState().connectionError).toContain('opening deal');
+
+      mocks.joinRoom.mockClear();
+      mocks.rejoinRoom.mockResolvedValueOnce({
+        success: true, role: 'guest', peerPresent: true, negotiationId: 1,
+      });
+      await api.joinGame('ABCD');
+      await flushMicrotasks();
+      expect(mocks.joinRoom).not.toHaveBeenCalled();
+      expect(mocks.rejoinRoom).toHaveBeenLastCalledWith(
+        'ABCD', 'guest', 'tok-guest', 8_000, { retry: false },
+      );
+      expect(mocks.createPeer).toHaveBeenLastCalledWith(false, 'ABCD', { negotiationId: 1 });
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('retains peer-reconnected notifications arriving during confirmation and ignores stale session confirmations', async () => {
@@ -634,20 +691,26 @@ describe('usePeer guest initial setup confirmation', () => {
     }
   });
 
-  it('keeps provisional host recovery retrying when rejoin returns Game has not started before guest confirms', async () => {
+  it('preserves the host opening when a reservation ACK is lost and retries rejoin', async () => {
     vi.useFakeTimers();
     vi.stubGlobal('window', { location: { search: '' } });
     try {
       const api = usePeer();
       await api.hostGame();
 
-      // Host opens data channel and deals opening state (hasStarted pending guest confirmation)
+      let loseReservationAck!: (result: 'ambiguous') => void;
+      mocks.confirmPeerConnected.mockImplementationOnce(
+        () => new Promise((resolve) => { loseReservationAck = resolve; }),
+      );
       mocks.peerConnected = true;
       mocks.emitStatus('connected');
-      expect(useGameStore.getState().gameState).not.toBeNull();
-      expect(useGameStore.getState().connectionStatus).toBe('connected');
+      expect(mocks.confirmPeerConnected).toHaveBeenCalledWith(
+        'ABCD', 0, undefined, { reserveOpening: true },
+      );
+      expect(mocks.sendPeerMessage).not.toHaveBeenCalled();
+      expect(useGameStore.getState().gameState).toBeNull();
 
-      // Channel drops right after opening deal: first host rejoin beats guest confirmation
+      // The data channel is lost before the host can send its opening payload.
       mocks.rejoinRoom
         .mockResolvedValueOnce({ success: false, error: 'Game has not started' })
         .mockResolvedValueOnce({
@@ -661,10 +724,12 @@ describe('usePeer guest initial setup confirmation', () => {
       mocks.createPeer.mockClear();
       mocks.peerConnected = false;
       mocks.emitStatus('disconnected');
+      loseReservationAck('ambiguous');
       await flushMicrotasks();
 
       // Must stay reconnecting (not terminal 'disconnected') and retry within the deadline
       expect(useGameStore.getState().connectionStatus).toBe('reconnecting');
+      expect(useGameStore.getState().gameState).not.toBeNull();
       expect(mocks.createPeer).not.toHaveBeenCalled();
 
       await vi.advanceTimersByTimeAsync(1_000);
@@ -1517,8 +1582,10 @@ describe('usePeer guest initial setup confirmation', () => {
       await api.hostGame();
 
       // Host opens data channel and deals provisional opening hand (unstarted on server)
+      mocks.confirmPeerConnected.mockResolvedValueOnce('ambiguous');
       mocks.peerConnected = true;
       mocks.emitStatus('connected');
+      await flushMicrotasks();
       expect(useGameStore.getState().gameState).not.toBeNull();
       expect(useGameStore.getState().connectionStatus).toBe('connected');
 

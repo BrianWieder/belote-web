@@ -547,6 +547,7 @@ export async function confirmPeerConnected(
   roomCode: string,
   negotiationId?: number,
   timeoutMs = 4_000,
+  options: { reserveOpening?: true } = {},
 ): Promise<ConfirmPeerConnectedResult> {
   if (!roomCode) {
     return 'rejected';
@@ -555,19 +556,22 @@ export async function confirmPeerConnected(
     return 'ambiguous';
   }
   try {
-    const res = await emitWithTimeout<{ ok?: boolean } | undefined>(
+    const res = await emitWithTimeout<{ ok?: boolean; openingSupported?: true } | undefined>(
       socket,
       'peer-connected',
       [
         {
           code: roomCode,
           ...(negotiationId !== undefined ? { negotiationId } : {}),
+          ...options,
         },
       ],
       timeoutMs,
       'Confirming room start timed out',
       'Disconnected while confirming room start',
     );
+    // Older signaling servers don't know how to reserve an opening deal.
+    if (options.reserveOpening && !res?.openingSupported) return 'ambiguous';
     return res?.ok ? 'confirmed' : 'rejected';
   } catch {
     return 'ambiguous';

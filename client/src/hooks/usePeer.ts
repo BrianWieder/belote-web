@@ -24,6 +24,7 @@ import {
   restartIce,
 } from '../networking/peer';
 import { useGameStore } from '../store/gameStore';
+import { isValidResumableGameState } from '../store/savedGame';
 import type { PeerMessage, SignalPayload } from '../networking/peer';
 import type { GameState } from '../game/types';
 
@@ -37,6 +38,7 @@ const MAX_QUEUED_GUEST_MESSAGES = 64;
 const MAX_QUEUED_GUEST_BYTES = 64 * 1024;
 const MAX_PENDING_FUTURE_SIGNALS = 64;
 const MAX_PENDING_FUTURE_SIGNAL_BYTES = 128 * 1024;
+const OPENING_RECOVERY_ERROR = 'Could not recover the opening deal. Retry the connection or go back to the lobby.';
 
 export function usePeer() {
   const setConnectionStatus = useGameStore((s) => s.setConnectionStatus);
@@ -63,6 +65,8 @@ export function usePeer() {
   const signalingRetryTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const passiveRestoreRetryTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const guestReconcileTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const openingRequestTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const retryGuestOpeningRef = useRef<((roomCode: string) => boolean) | null>(null);
   const guestReconcileCancelRef = useRef<(() => void) | null>(null);
   const passiveRestoreAttemptsRef = useRef(0);
   const reconnectingRef = useRef(false);
@@ -172,7 +176,15 @@ export function usePeer() {
     [],
   );
 
+  const clearOpeningRequest = useCallback(() => {
+    if (openingRequestTimerRef.current !== null) {
+      clearTimeout(openingRequestTimerRef.current);
+      openingRequestTimerRef.current = null;
+    }
+  }, []);
+
   const clearGuestConfirmationState = useCallback(() => {
+    clearOpeningRequest();
     awaitingInitialJoinPeerRef.current = false;
     pendingJoinRoomCodeRef.current = null;
     pendingInitialGuestConfirmRef.current = false;
@@ -189,7 +201,7 @@ export function usePeer() {
     const cancelWait = guestReconcileCancelRef.current;
     guestReconcileCancelRef.current = null;
     cancelWait?.();
-  }, []);
+  }, [clearOpeningRequest]);
 
   const clearReconnectState = useCallback(() => {
     if (reconnectTimeoutRef.current !== null) {
@@ -219,15 +231,32 @@ export function usePeer() {
   }, []);
 
   useEffect(() => {
-    const failReconnection = (attemptId: number) => {
+    let pendingHostOpening: { sessionId: number } | null = null;
+
+    const isWaitingForOpening = (store = useGameStore.getState()) =>
+      !store.isHost &&
+      !store.gameState &&
+      store.connectionStatus === 'connecting' &&
+      store.connectionError === null &&
+      Boolean(store.roomCode && store.reconnectToken) &&
+      !pendingInitialGuestConfirmRef.current &&
+      unconfirmedGuestStartRef.current === null;
+
+    const failReconnection = (attemptId: number, openingError = OPENING_RECOVERY_ERROR) => {
       if (reconnectAttemptIdRef.current !== attemptId) return;
+      clearOpeningRequest();
       clearReconnectState();
       pendingRejoinRequestsRef.current = 0;
       pendingFutureSignalsRef.current = [];
       pendingFutureSignalBytesRef.current = 0;
       startedNegotiationIdRef.current = null;
       destroyPeer();
-      setConnectionStatus('disconnected');
+      if (useGameStore.getState().gameState) {
+        setConnectionStatus('disconnected');
+      } else {
+        setConnectionError(openingError);
+        setConnectionStatus('connecting');
+      }
     };
 
     const ensureReconnectDeadline = (): number => {
@@ -237,7 +266,8 @@ export function usePeer() {
       reconnectingRef.current = true;
       const attemptId = ++reconnectAttemptIdRef.current;
       reconnectDeadlineRef.current = performance.now() + RECONNECT_TIMEOUT_MS;
-      setConnectionStatus('reconnecting');
+      // Before hydration the guest is still on the lobby's joining screen.
+      if (useGameStore.getState().gameState) setConnectionStatus('reconnecting');
       reconnectTimeoutRef.current = setTimeout(() => {
         failReconnection(attemptId);
       }, RECONNECT_TIMEOUT_MS);
@@ -316,8 +346,9 @@ export function usePeer() {
     ) => {
       if (reconnectAttemptIdRef.current !== attemptId) return;
 
-      const { roomCode, reconnectToken, isHost, gameState } = useGameStore.getState();
-      if (!gameState || !roomCode || !reconnectToken) {
+      const store = useGameStore.getState();
+      const { roomCode, reconnectToken, isHost, gameState } = store;
+      if ((!gameState && !isWaitingForOpening(store)) || !roomCode || !reconnectToken) {
         failReconnection(attemptId);
         return;
       }
@@ -380,7 +411,7 @@ export function usePeer() {
           const latest = useGameStore.getState();
           if (
             sessionIdRef.current !== sessionId ||
-            !latest.gameState ||
+            (!latest.gameState && !isWaitingForOpening(latest)) ||
             latest.roomCode !== roomCode ||
             latest.connectionStatus === 'disconnected'
           ) {
@@ -388,17 +419,15 @@ export function usePeer() {
           }
 
           if (!result.success) {
-            // A provisional host rejoin can reach the server before the guest's
-            // `peer-connected` confirmation commits `hasStarted`; keep retrying
-            // within the existing deadline instead of terminating recovery early.
-            if (isHost && result.error === 'Game has not started') {
-              if (activeNegotiationIdRef.current === startingNegotiationId) {
-                scheduleSignalingRetry(attemptId, true, failedNegotiationId);
-              }
+            if (activeNegotiationIdRef.current !== startingNegotiationId) return;
+            // Rejoin can race with the opening reservation or initial guest confirmation.
+            // Keep retrying within the existing deadline.
+            if ((isHost || isWaitingForOpening(latest)) && result.error === 'Game has not started') {
+              scheduleSignalingRetry(attemptId, true, failedNegotiationId);
               return;
             }
             // Server-side terminal rejection (invalid token, expired/missing room)
-            failReconnection(attemptId);
+            failReconnection(attemptId, result.error);
             return;
           }
 
@@ -530,6 +559,38 @@ export function usePeer() {
       }
     };
 
+    retryGuestOpeningRef.current = (roomCode) => {
+      const store = useGameStore.getState();
+      if (
+        store.roomCode !== roomCode || store.isHost || store.gameState ||
+        store.connectionStatus !== 'connecting' || store.connectionError !== OPENING_RECOVERY_ERROR ||
+        !store.reconnectToken
+      ) {
+        return false;
+      }
+      setConnectionError(null);
+      startReconnection();
+      return true;
+    };
+
+    const requestMissingOpening = () => {
+      clearOpeningRequest();
+      const deadline = performance.now() + RECONNECT_TIMEOUT_MS;
+      const request = () => {
+        openingRequestTimerRef.current = null;
+        const store = useGameStore.getState();
+        if (!isWaitingForOpening(store) || !isPeerConnected()) return;
+        if (performance.now() >= deadline) {
+          destroyPeer();
+          setConnectionError(OPENING_RECOVERY_ERROR);
+          return;
+        }
+        store.requestResync();
+        openingRequestTimerRef.current = setTimeout(request, SIGNALING_RETRY_DELAY_MS);
+      };
+      openingRequestTimerRef.current = setTimeout(request, SIGNALING_RETRY_DELAY_MS);
+    };
+
     const dispatchGameplayMessage = (msg: PeerMessage) => {
       switch (msg.type) {
         case 'game-action':
@@ -618,6 +679,7 @@ export function usePeer() {
     const handleGuestInitialState = (applyInitialState: () => void) => {
       const { roomCode, reconnectToken, isHost, gameState } = useGameStore.getState();
       if (isHost || gameState || pendingInitialGuestConfirmRef.current) return;
+      clearOpeningRequest();
       const sessionId = sessionIdRef.current;
       const negId = activeNegotiationIdRef.current;
       unconfirmedGuestStartRef.current = null;
@@ -789,9 +851,8 @@ export function usePeer() {
         }
       };
 
-      // Require server confirmation of `peer-connected` before entering the match.
-      // If signaling drops ambiguously (server may have committed before sending ACK),
-      // keep opening state staged and retry reconciliation within a bounded window.
+      // Require server confirmation before entering the match. If the ACK is lost
+      // or the signaling socket was replaced, reconcile with the reserved seat.
       void (async () => {
         const outcome = await confirmPeerConnected(roomCode ?? '', negId);
         if (!isCurrentConfirmation()) return;
@@ -800,7 +861,7 @@ export function usePeer() {
           finalizeConfirmed();
           return;
         }
-        if (outcome === 'rejected' || !roomCode || !reconnectToken) {
+        if (!roomCode || !reconnectToken) {
           abortUnstarted();
           return;
         }
@@ -898,6 +959,10 @@ export function usePeer() {
     };
 
     setMessageHandler((msg: PeerMessage) => {
+      if (msg.type === 'game-state' && isWaitingForOpening() && isValidResumableGameState(msg.state)) {
+        handleGuestInitialState(() => receiveResumeGame(msg.state));
+        return;
+      }
       switch (msg.type) {
         case 'sync-seed': {
           handleGuestInitialState(() => {
@@ -1062,6 +1127,55 @@ export function usePeer() {
         });
     };
 
+    const reserveHostOpening = async (roomCode: string, negotiationId: number) => {
+      const sessionId = sessionIdRef.current;
+      if (pendingHostOpening?.sessionId === sessionId) return;
+      const reservation = { sessionId };
+      pendingHostOpening = reservation;
+      const outcome = await confirmPeerConnected(roomCode, negotiationId, undefined, { reserveOpening: true });
+      if (pendingHostOpening !== reservation) return;
+      pendingHostOpening = null;
+      if (sessionIdRef.current !== sessionId) return;
+
+      // An ACK that was lost in transit may still have reserved the seats.
+      // Preserve the deal locally in that case so active recovery can resend it.
+      if (outcome === 'rejected') {
+        destroyPeer();
+        setConnectionError("Couldn't reserve the opening deal. Ask your opponent to reconnect.");
+        return;
+      }
+
+      const store = useGameStore.getState();
+      let delivered: boolean;
+      if (store.pendingResumeState) {
+        const resumed = store.pendingResumeState;
+        delivered = isPeerConnected() && sendPeerMessage({ type: 'resume-game', state: resumed });
+        provisionalInitialResumeRef.current = resumed;
+        store.hydrateGame(resumed);
+      } else {
+        // Allow tests/debugging to pin a specific deck via ?seed= in the URL.
+        const seedOverride = new URLSearchParams(window.location.search).get('seed')?.trim();
+        const seed = seedOverride || (
+          typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+            ? crypto.randomUUID()
+            : Math.random().toString(36).substring(2)
+        );
+        const dealer = 0;
+        const options = store.matchOptions;
+        delivered = isPeerConnected() && sendPeerMessage({ type: 'sync-seed', seed, dealer, options });
+        provisionalInitialResumeRef.current = null;
+        store.initGame(seed, dealer, options);
+      }
+
+      if (delivered && isPeerConnected()) {
+        setConnectionStatus('connected');
+        store.sendPlayerInfo();
+      } else {
+        destroyPeer();
+        startReconnection();
+      }
+    };
+
     setStatusHandler((status) => {
       if (status === 'connected') {
         // The reconnect deadline is terminal: if a replacement channel opens after the
@@ -1078,50 +1192,12 @@ export function usePeer() {
 
         const store = useGameStore.getState();
         if (!store.gameState) {
-          // Initial lobby/join handshake: host deals or sends resumed snapshot.
-          if (store.isHost) {
-            if (store.pendingResumeState) {
-              const resumed = store.pendingResumeState;
-              if (!sendPeerMessage({ type: 'resume-game', state: resumed })) {
-                destroyPeer();
-                setConnectionError(
-                  "Couldn't send the saved match to your opponent. Please try again.",
-                );
-                setConnectionStatus('in-lobby');
-                return;
-              }
-              setConnectionStatus('connected');
-              provisionalInitialResumeRef.current = resumed;
-              store.hydrateGame(resumed);
-              store.sendPlayerInfo();
-            } else {
-              // Allow tests/debugging to pin a specific deck via ?seed= in the URL.
-              const seedOverride = new URLSearchParams(window.location.search)
-                .get('seed')
-                ?.trim();
-              const seed =
-                seedOverride ||
-                (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
-                  ? crypto.randomUUID()
-                  : Math.random().toString(36).substring(2));
-              const dealer: 0 | 1 = 0;
-              const options = store.matchOptions;
-              if (!sendPeerMessage({ type: 'sync-seed', seed, dealer, options })) {
-                destroyPeer();
-                setConnectionError(
-                  "Couldn't send the opening deal to your opponent. Please try again.",
-                );
-                setConnectionStatus('in-lobby');
-                return;
-              }
-              setConnectionStatus('connected');
-              provisionalInitialResumeRef.current = null;
-              store.initGame(seed, dealer, options);
-              store.sendPlayerInfo();
-            }
-          } else {
-            // Guest stays in 'connecting' until sync-seed / resume-game initializes
-            // the match, keeping the join screen and Back button available if setup fails.
+          if (store.isHost && store.roomCode) {
+            void reserveHostOpening(store.roomCode, completedNegotiationId);
+          } else if (isWaitingForOpening(store)) {
+            // A host on a replacement channel can send a full snapshot in lieu
+            // of the original opening message; request it if the channel goes quiet.
+            requestMissingOpening();
           }
         } else {
           // Reconnected during an active game: restore signaling seat (in case
@@ -1143,8 +1219,9 @@ export function usePeer() {
           store.sendPlayerInfo();
         }
       } else if (status === 'disconnected') {
-        const { gameState } = useGameStore.getState();
-        if (gameState) {
+        clearOpeningRequest();
+        const store = useGameStore.getState();
+        if (store.gameState || isWaitingForOpening(store)) {
           if (reconnectingRef.current) {
             // A replacement peer (or ICE restart) failed before the reconnect
             // deadline expired: coordinate a fresh negotiation within the deadline.
@@ -1159,7 +1236,10 @@ export function usePeer() {
           } else {
             startReconnection();
           }
-        } else if (!pendingInitialGuestConfirmRef.current) {
+        } else if (
+          !pendingInitialGuestConfirmRef.current &&
+          pendingHostOpening?.sessionId !== sessionIdRef.current
+        ) {
           setConnectionError(
             "Couldn't establish a direct connection. This often happens on cellular networks. Try Wi-Fi, or tap Back and try again.",
           );
@@ -1204,6 +1284,7 @@ export function usePeer() {
     };
 
     const resetProvisionalHostState = (gameState: GameState | null) => {
+      pendingHostOpening = null;
       clearReconnectState();
       destroyPeer();
       startedNegotiationIdRef.current = null;
@@ -1225,11 +1306,8 @@ export function usePeer() {
     const handlePeerJoined = () => {
       const { roomCode, gameState, isHost } = useGameStore.getState();
       if (!roomCode || !isHost) return;
-      // The server only emits peer-joined while the room is still unstarted
-      // (before guest peer-connected confirmation). If the host already dealt a
-      // provisional opening hand whose channel failed before guest confirmation,
-      // reset provisional state so the retrying guest receives a fresh offer and deal.
-      if (gameState) {
+      // A fresh join can replace a failed provisional opening on legacy servers.
+      if (gameState || pendingHostOpening?.sessionId === sessionIdRef.current) {
         resetProvisionalHostState(gameState);
         setConnectionStatus('in-lobby');
       }
@@ -1242,9 +1320,8 @@ export function usePeer() {
     const handlePeerJoinCancelled = () => {
       const { gameState, isHost, roomCode } = useGameStore.getState();
       if (!isHost || !roomCode) return;
-      // The server only emits peer-join-cancelled while the room is still unstarted
-      // (before guest peer-connected confirmation). Always return the host to a
-      // joinable lobby state and preserve any accepted progress for resumption.
+      // Before the server reserves the opening, a cancelled join returns the
+      // host to a joinable lobby and preserves any saved match for resumption.
       resetProvisionalHostState(gameState);
       setConnectionError(null);
       setConnectionStatus('in-lobby');
@@ -1270,8 +1347,9 @@ export function usePeer() {
           ) {
             pendingPeerReconnectedRef.current = { negotiationId, initiator: isHost };
           }
+          return;
         }
-        return;
+        if (!isWaitingForOpening()) return;
       }
       if (reconnectingRef.current && performance.now() >= reconnectDeadlineRef.current) return;
       if (
@@ -1349,7 +1427,7 @@ export function usePeer() {
       // reserves the room; leave confirmation / retry in control instead of showing disconnected.
       if (pendingInitialGuestConfirmRef.current || unconfirmedGuestStartRef.current !== null) return;
 
-      if (gameState) {
+      if (gameState || isWaitingForOpening()) {
         // Keep the 18-second reconnect deadline terminal: once disconnected,
         // preserved disconnect notifications must not start a fresh attempt.
         if (connectionStatus === 'disconnected') return;
@@ -1424,6 +1502,7 @@ export function usePeer() {
       startedNegotiationIdRef.current = null;
       completedNegotiationIdRef.current = null;
       provisionalInitialResumeRef.current = null;
+      retryGuestOpeningRef.current = null;
       pendingRejoinRequestsRef.current = 0;
       unconfirmedGuestStartRef.current = null;
       resumeUnconfirmedStartRef.current = null;
@@ -1440,6 +1519,7 @@ export function usePeer() {
     };
   }, [
     clearGuestConfirmationState,
+    clearOpeningRequest,
     clearReconnectState,
     consumePendingFutureSignals,
     setConnectionStatus,
@@ -1531,6 +1611,7 @@ export function usePeer() {
     ) {
       return;
     }
+    if (retryGuestOpeningRef.current?.(normalizedCode)) return;
     const savedUnconfirmed =
       unconfirmedGuestStartRef.current?.roomCode === normalizedCode
         ? unconfirmedGuestStartRef.current
