@@ -39,7 +39,7 @@ cd client && npm run dev
 Open `http://localhost:5173`:
 
 - **Play with a friend:** Create a table and share the invite link or 4-character room code. The host can resume a saved match on the same browser and share a new invite. For local testing, open a second tab or browser profile as the guest.
-- **Play solo:** Choose Casual or Smart and select **Play vs. Bot**. Solo play needs no signaling server. An unfinished solo match is saved separately from multiplayer and can be resumed on the same browser.
+- **Play solo:** Choose Casual or Smart and select **Play vs. Bot**. Solo play needs no signaling server. The browser keeps one solo save, separate from multiplayer. If the browser can’t save or another tab changes that save, you can keep playing and the game tells you that your progress isn’t being saved.
 - **Table rules:** Choose a target of 500, 1,000, or 1,500 points (default: 1,000). Enable optional Capot to award 252 points for winning all 16 tricks, plus 20 if the winner declared Belote and Rebelote.
 
 ## How It Works

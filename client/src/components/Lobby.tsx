@@ -2,6 +2,7 @@ import { useEffect, useRef, useState, type RefObject } from 'react';
 import { motion, useReducedMotion } from 'framer-motion';
 import { useGameStore } from '../store/gameStore';
 import {
+  BOT_SAVE_CHANGED_EVENT,
   clearSavedBotGame,
   clearSavedGame,
   describeSavedPhase,
@@ -121,7 +122,7 @@ export function Lobby({ peerActions }: LobbyProps) {
   );
   const [joinCode, setJoinCode] = useState(() => initialInviteCode ?? '');
   const [error, setError] = useState('');
-  const [loadingAction, setLoadingAction] = useState<'create' | 'resume' | 'join' | 'retry' | null>(null);
+  const [loadingAction, setLoadingAction] = useState<'create' | 'resume' | 'join' | 'retry' | 'discard-solo' | null>(null);
   const [copyCodeStatus, setCopyCodeStatus] = useState<'idle' | 'copied' | 'failed'>('idle');
   const [copyLinkStatus, setCopyLinkStatus] = useState<'idle' | 'copied' | 'failed'>('idle');
   const [savedGame, setSavedGame] = useState<SavedGameSnapshot | null>(() => loadSavedGame());
@@ -152,16 +153,21 @@ export function Lobby({ peerActions }: LobbyProps) {
   const loading = loadingAction !== null;
 
   useEffect(() => {
+    const refreshBotSave = () => setSavedBotGame(loadSavedBotGame());
     const handleStorage = (e: StorageEvent) => {
       if (e.key === null || e.key === SAVED_GAME_STORAGE_KEY) {
         setSavedGame(loadSavedGame());
       }
       if (e.key === null || e.key === SAVED_BOT_GAME_STORAGE_KEY) {
-        setSavedBotGame(loadSavedBotGame());
+        refreshBotSave();
       }
     };
     window.addEventListener('storage', handleStorage);
-    return () => window.removeEventListener('storage', handleStorage);
+    window.addEventListener(BOT_SAVE_CHANGED_EVENT, refreshBotSave);
+    return () => {
+      window.removeEventListener('storage', handleStorage);
+      window.removeEventListener(BOT_SAVE_CHANGED_EVENT, refreshBotSave);
+    };
   }, []);
 
   useEffect(() => {
@@ -249,10 +255,27 @@ export function Lobby({ peerActions }: LobbyProps) {
     // Retire any pending multiplayer peer/signaling session before entering solo mode.
     cancelConnection();
     if (snapshot) {
-      resumeBotGame(snapshot);
+      if (!resumeBotGame(snapshot)) {
+        setSavedBotGame(loadSavedBotGame());
+        setError('The saved solo game changed. Check the latest save and try again.');
+      }
     } else {
-      startBotGame(botDifficulty);
+      startBotGame(botDifficulty, undefined, savedBotGame?.gameState ?? 'empty');
     }
+  };
+
+  const handleDiscardBotGame = async () => {
+    if (!savedBotGame) return;
+    setLoadingAction('discard-solo');
+    setError('');
+    const result = await clearSavedBotGame(savedBotGame.gameState);
+    setSavedBotGame(loadSavedBotGame());
+    if (result === 'conflict') {
+      setError('The saved solo game changed. Review the latest save before discarding it.');
+    } else if (result === 'unavailable') {
+      setError('Could not discard the saved solo game in this browser.');
+    }
+    setLoadingAction(null);
   };
 
   const handleCreate = async () => {
@@ -806,10 +829,7 @@ export function Lobby({ peerActions }: LobbyProps) {
               snapshot={savedBotGame}
               disabled={loading}
               onResume={() => enterBotGame(savedBotGame)}
-              onDiscard={() => {
-                clearSavedBotGame();
-                setSavedBotGame(null);
-              }}
+              onDiscard={handleDiscardBotGame}
             />
           )}
 

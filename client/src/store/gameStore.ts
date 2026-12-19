@@ -15,10 +15,14 @@ import { addGameBreadcrumb, setGameContext } from '../telemetry';
 import {
   isValidGameState,
   isValidResumableGameState,
+  loadSavedBotGame,
+  matchesBotSaveRevision,
   normalizeGameState,
   sanitizeMatchOptions,
   saveBotGame,
   saveHostGame,
+  type BotSaveResult,
+  type BotSaveRevision,
   type SavedBotGameSnapshot,
 } from './savedGame';
 import { loadPlayerName, sanitizePlayerName, savePlayerName } from './playerName';
@@ -80,6 +84,7 @@ interface GameStore {
   localPlayer: PlayerID;
   gameMode: GameMode;
   botDifficulty: BotDifficulty;
+  botSaveStatus: BotSaveResult | null;
 
   // Game state
   gameState: GameState | null;
@@ -127,8 +132,8 @@ interface GameStore {
   toggleTwoTapPlay: () => void;
   setSelectedCardKey: (key: string | null) => void;
 
-  startBotGame: (difficulty?: BotDifficulty, dealer?: PlayerID) => void;
-  resumeBotGame: (snapshot: SavedBotGameSnapshot) => void;
+  startBotGame: (difficulty?: BotDifficulty, dealer?: PlayerID, expectedSave?: BotSaveRevision | 'empty') => void;
+  resumeBotGame: (snapshot: SavedBotGameSnapshot) => boolean;
   performBotAction: (action: GameAction) => void;
   initGame: (seed: string, dealer: PlayerID, options?: Partial<MatchOptions>) => void;
   hydrateGame: (state: GameState) => void;
@@ -155,6 +160,7 @@ function botGameSession(gameState: GameState, botDifficulty: BotDifficulty, play
   return {
     gameMode: 'bot',
     botDifficulty,
+    botSaveStatus: null,
     connectionStatus: 'connected',
     connectionError: null,
     roomCode: null,
@@ -175,6 +181,34 @@ function botGameSession(gameState: GameState, botDifficulty: BotDifficulty, play
   } satisfies Partial<GameStore>;
 }
 
+interface BotSaveProgress {
+  status: BotSaveResult;
+  lastSaved: BotSaveRevision | null;
+}
+
+let pendingBotSave: Promise<BotSaveProgress> | null = null;
+
+function trackBotSave(save: Promise<BotSaveProgress>) {
+  pendingBotSave = save;
+  void save.then(({ status }) => {
+    if (pendingBotSave === save && useGameStore.getState().gameMode === 'bot') {
+      useGameStore.setState({ botSaveStatus: status });
+    }
+  });
+}
+
+function autosaveBotProgress(state: GameState, difficulty: BotDifficulty) {
+  if (!pendingBotSave) return;
+  trackBotSave(pendingBotSave.then(async (previous) => {
+    if (!previous.lastSaved || previous.status === 'conflict') return previous;
+    const status = await saveBotGame(state, difficulty, previous.lastSaved);
+    const lastSaved = status === 'saved'
+      ? (state.phase === 'game-over' ? null : state)
+      : previous.lastSaved;
+    return { status, lastSaved };
+  }));
+}
+
 const initialLocalPlayerName = loadPlayerName();
 
 export const useGameStore = create<GameStore>((set, get) => ({
@@ -186,6 +220,7 @@ export const useGameStore = create<GameStore>((set, get) => ({
   localPlayer: 0,
   gameMode: 'p2p',
   botDifficulty: 'smart',
+  botSaveStatus: null,
   gameState: null,
   pendingResumeState: null,
   hostGameSaved: false,
@@ -213,6 +248,7 @@ export const useGameStore = create<GameStore>((set, get) => ({
       isHost: false,
       localPlayer: 0,
       gameMode: 'p2p',
+      botSaveStatus: null,
       gameState: null,
       pendingResumeState: null,
       hostGameSaved: false,
@@ -321,7 +357,7 @@ export const useGameStore = create<GameStore>((set, get) => ({
   },
   setSelectedCardKey: (key) => set({ selectedCardKey: key }),
 
-  startBotGame: (difficulty, dealer) => {
+  startBotGame: (difficulty, dealer, expectedSave = 'empty') => {
     const prev = get();
     const resolvedDifficulty = difficulty ?? prev.botDifficulty;
     const resolvedDealer: PlayerID =
@@ -337,20 +373,40 @@ export const useGameStore = create<GameStore>((set, get) => ({
     const seed = generateMatchSeed();
     const state = createInitialState(seed, resolvedDealer, resolvedOptions);
 
-    saveBotGame(state, resolvedDifficulty);
     set(botGameSession(state, resolvedDifficulty, prev.localPlayerName));
+    const saveNewGame = async (): Promise<BotSaveProgress> => {
+      const status = await saveBotGame(state, resolvedDifficulty, expectedSave);
+      return { status, lastSaved: status === 'saved' ? state : null };
+    };
+
+    if (prev.gameMode === 'bot' && pendingBotSave) {
+      // A rematch may create a save after the previous one was completed.
+      // It must not replace a slot belonging to another tab.
+      trackBotSave(pendingBotSave.then((previous) => {
+        if (previous.status === 'saved' && previous.lastSaved === null) return saveNewGame();
+        return {
+          status: previous.status === 'saved' ? 'conflict' : previous.status,
+          lastSaved: null,
+        };
+      }));
+    } else {
+      trackBotSave(saveNewGame());
+    }
     setGameContext(state, 0, 'bot');
     addGameBreadcrumb(
       `Bot game started (difficulty: ${resolvedDifficulty}, dealer: ${resolvedDealer})`,
     );
   },
 
-  resumeBotGame: ({ gameState, difficulty }) => {
-    if (!isValidResumableGameState(gameState)) return;
-    const state = normalizeGameState(gameState);
-    set(botGameSession(state, difficulty, get().localPlayerName));
+  resumeBotGame: (snapshot) => {
+    const saved = loadSavedBotGame();
+    if (!saved || !matchesBotSaveRevision(saved.gameState, snapshot.gameState)) return false;
+    const { gameState: state, difficulty } = saved;
+    pendingBotSave = Promise.resolve({ status: 'saved', lastSaved: state });
+    set({ ...botGameSession(state, difficulty, get().localPlayerName), botSaveStatus: 'saved' });
     setGameContext(state, 0, 'bot');
     addGameBreadcrumb('Bot game resumed');
+    return true;
   },
 
   performBotAction: (action) => {
@@ -363,7 +419,7 @@ export const useGameStore = create<GameStore>((set, get) => ({
     const next = applyAction(gameState, botPlayer, action);
     if (next.sequenceNumber === gameState.sequenceNumber) return;
 
-    saveBotGame(next, botDifficulty);
+    autosaveBotProgress(next, botDifficulty);
     set({ gameState: next, selectedCardKey: null });
     setGameContext(next, localPlayer, 'bot');
     addGameBreadcrumb(`Bot action: ${action.type}`, 'info', action);
@@ -436,7 +492,7 @@ export const useGameStore = create<GameStore>((set, get) => ({
     if (next.sequenceNumber === gameState.sequenceNumber) return; // action was rejected
 
     if (gameMode === 'bot') {
-      saveBotGame(next, botDifficulty);
+      autosaveBotProgress(next, botDifficulty);
       set({ gameState: next, selectedCardKey: null });
       setGameContext(next, localPlayer, 'bot');
       addGameBreadcrumb(`Local action: ${action.type}`, 'info', action);
@@ -604,7 +660,7 @@ export const useGameStore = create<GameStore>((set, get) => ({
 
     if (gameMode === 'bot') {
       const next = startNewRound(gameState);
-      saveBotGame(next, botDifficulty);
+      autosaveBotProgress(next, botDifficulty);
       set({
         gameState: next,
         roundReady: [false, false],
