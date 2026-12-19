@@ -1,4 +1,5 @@
 import { test, expect, type Page } from '@playwright/test';
+import { SAVED_BOT_GAME_STORAGE_KEY, type SavedBotGameSnapshot } from '../src/store/savedGame';
 
 async function completeBiddingVsBot(page: Page) {
   const deadline = Date.now() + 20_000;
@@ -201,5 +202,86 @@ test.describe('Solo AI bot mode & local UX', () => {
     await expect(
       page.locator(`button[data-playable][data-testid="${targetTestId}"]`),
     ).toHaveCount(0);
+  });
+
+  test('resumes a solo match after reload with its difficulty, rules, and played cards', async ({ page }) => {
+    await page.goto('/');
+    await page.getByTestId('table-rules-toggle').click();
+    await page.getByTestId('target-score-500').click();
+    await page.getByTestId('capot-toggle').click();
+    await page.getByTestId('bot-difficulty-casual').click();
+    await page.getByTestId('play-vs-bot').click();
+    await completeBiddingVsBot(page);
+
+    const playable = page.locator('button[data-playable]:not(:disabled)').first();
+    const cardId = (await playable.getAttribute('data-testid'))!;
+    const cardButton = page.locator(`button[data-testid="${cardId}"]`);
+    await playable.click();
+    await expect(cardButton).toHaveCount(0);
+    await expect.poll(() => page.evaluate(({ key, id }) => {
+      const raw = localStorage.getItem(key);
+      if (!raw) return false;
+      const { gameState } = JSON.parse(raw) as SavedBotGameSnapshot;
+      return [...gameState.tricks, gameState.currentTrick].some(({ cards }) => {
+        const card = cards[0];
+        return card && `card-${card.rank}-${card.suit}` === id;
+      });
+    }, { key: SAVED_BOT_GAME_STORAGE_KEY, id: cardId })).toBe(true);
+
+    await page.reload();
+    await expect(page.getByTestId('saved-bot-game-card')).toContainText('Casual bot');
+    await page.getByTestId('resume-bot-game').click();
+    await expect(page.getByTestId('play-area')).toBeVisible();
+    await expect(cardButton).toHaveCount(0);
+    await expect(page.getByTestId('scoreboard')).toContainText('Bot (Casual)');
+    await expect(page.getByTestId('scoreboard')).toContainText('First to 500');
+    await page.getByTestId('open-rules').click();
+    await expect(page.getByTestId('rules-modal')).toContainText('Capot (252 pts)');
+  });
+
+  test('a stale solo tab cannot overwrite a replacement save or recreate a discarded save', async ({
+    page: firstTab,
+    context,
+  }) => {
+    const secondTab = await context.newPage();
+    await Promise.all([firstTab.goto('/'), secondTab.goto('/')]);
+    await firstTab.getByTestId('bot-difficulty-casual').click();
+    await firstTab.getByTestId('play-vs-bot').click();
+    await expect(secondTab.getByTestId('saved-bot-game-card')).toContainText('Casual bot');
+
+    await secondTab.getByRole('button', { name: 'New solo game' }).click();
+    await secondTab.getByTestId('leave-bot-game').click();
+    await expect(secondTab.getByTestId('saved-bot-game-card')).toContainText('Smart bot');
+
+    await firstTab.getByTestId('bid-take').click();
+    await expect(firstTab.getByTestId('solo-save-warning')).toContainText('no longer being saved');
+    await expect(firstTab.getByTestId('play-area')).toBeVisible();
+    await expect(secondTab.getByTestId('saved-bot-game-card')).toContainText('Smart bot');
+
+    await secondTab.getByTestId('resume-bot-game').click();
+    await firstTab.getByTestId('leave-bot-game').click();
+    await firstTab.getByTestId('discard-saved-bot-game').click();
+    await expect(firstTab.getByTestId('saved-bot-game-card')).toHaveCount(0);
+
+    await secondTab.getByTestId('bid-take').click();
+    await expect(secondTab.getByTestId('solo-save-warning')).toContainText('no longer being saved');
+    await expect(secondTab.getByTestId('play-area')).toBeVisible();
+    await firstTab.reload();
+    await expect(firstTab.getByTestId('saved-bot-game-card')).toHaveCount(0);
+  });
+
+  test('continues solo play and warns when browser storage rejects a save', async ({ page }) => {
+    await page.addInitScript((key) => {
+      const setItem = Storage.prototype.setItem;
+      Storage.prototype.setItem = function (name, value) {
+        if (name === key) throw new DOMException('Storage full', 'QuotaExceededError');
+        setItem.call(this, name, value);
+      };
+    }, SAVED_BOT_GAME_STORAGE_KEY);
+    await page.goto('/');
+    await page.getByTestId('play-vs-bot').click();
+    await expect(page.getByTestId('solo-save-warning')).toContainText('couldn’t be saved');
+    await page.getByTestId('bid-take').click();
+    await expect(page.getByTestId('play-area')).toBeVisible();
   });
 });

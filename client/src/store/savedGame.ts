@@ -1,13 +1,23 @@
 import type { Card, GameState, MatchOptions, Phase, PlayerID, Rank, Suit, TargetScore } from '../game/types';
 import { DEFAULT_MATCH_OPTIONS, TARGET_SCORES } from '../game/types';
+import type { BotDifficulty } from '../game/bot';
 
 export const SAVED_GAME_STORAGE_KEY = 'belote-web:saved-game:v1';
+export const SAVED_BOT_GAME_STORAGE_KEY = 'belote-web:saved-bot-game:v1';
+export const BOT_SAVE_CHANGED_EVENT = 'belote:bot-save-changed';
 
 export interface SavedGameSnapshot {
   version: 1;
   savedAt: number;
   gameState: GameState;
 }
+
+export interface SavedBotGameSnapshot extends SavedGameSnapshot {
+  difficulty: BotDifficulty;
+}
+
+export type BotSaveRevision = Pick<GameState, 'seed' | 'sequenceNumber'>;
+export type BotSaveResult = 'saved' | 'conflict' | 'unavailable';
 
 const VALID_SUITS = new Set<Suit>(['hearts', 'diamonds', 'clubs', 'spades']);
 const VALID_RANKS = new Set<Rank>(['7', '8', '9', '10', 'J', 'Q', 'K', 'A']);
@@ -202,6 +212,16 @@ export function isValidResumableGameState(value: unknown): value is GameState {
   return isValidGameState(value) && value.phase !== 'game-over';
 }
 
+function isSavedGameSnapshot(value: unknown): value is SavedGameSnapshot {
+  return (
+    isRecord(value) &&
+    value.version === 1 &&
+    typeof value.savedAt === 'number' &&
+    Number.isFinite(value.savedAt) &&
+    isValidResumableGameState(value.gameState)
+  );
+}
+
 function getDefaultStorage(): Storage | null {
   try {
     if (typeof window === 'undefined' || !window.localStorage) return null;
@@ -237,13 +257,7 @@ export function loadSavedGame(storage: Storage | null = getDefaultStorage()): Sa
     const raw = storage.getItem(SAVED_GAME_STORAGE_KEY);
     if (!raw) return null;
     const parsed: unknown = JSON.parse(raw);
-    if (
-      !isRecord(parsed) ||
-      parsed.version !== 1 ||
-      typeof parsed.savedAt !== 'number' ||
-      !Number.isFinite(parsed.savedAt) ||
-      !isValidResumableGameState(parsed.gameState)
-    ) {
+    if (!isSavedGameSnapshot(parsed)) {
       storage.removeItem(SAVED_GAME_STORAGE_KEY);
       return null;
     }
@@ -269,6 +283,95 @@ export function clearSavedGame(storage: Storage | null = getDefaultStorage()): v
   } catch {
     // Ignore storage errors
   }
+}
+
+function readSavedBotGame(storage: Storage): SavedBotGameSnapshot | null {
+  const raw = storage.getItem(SAVED_BOT_GAME_STORAGE_KEY);
+  if (!raw) return null;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return null;
+  }
+  if (
+    !isSavedGameSnapshot(parsed) ||
+    !('difficulty' in parsed) ||
+    (parsed.difficulty !== 'casual' && parsed.difficulty !== 'smart')
+  ) {
+    return null;
+  }
+  return {
+    version: 1,
+    savedAt: parsed.savedAt,
+    difficulty: parsed.difficulty,
+    gameState: normalizeGameState(parsed.gameState),
+  };
+}
+
+export function loadSavedBotGame(storage: Storage | null = getDefaultStorage()): SavedBotGameSnapshot | null {
+  try {
+    return storage ? readSavedBotGame(storage) : null;
+  } catch {
+    return null;
+  }
+}
+
+export function matchesBotSaveRevision(
+  state: BotSaveRevision | undefined,
+  expected: BotSaveRevision | 'empty',
+): boolean {
+  if (expected === 'empty') return state === undefined;
+  return state?.seed === expected.seed && state.sequenceNumber === expected.sequenceNumber;
+}
+
+async function changeBotSave(
+  expected: BotSaveRevision | 'empty',
+  snapshot: SavedBotGameSnapshot | null,
+  storage: Storage | null,
+): Promise<BotSaveResult> {
+  try {
+    const locks = globalThis.navigator?.locks;
+    if (!storage || !locks) return 'unavailable';
+
+    // localStorage's individual operations are atomic; the revision check and
+    // mutation need an origin-wide lock to be atomic as a pair.
+    const result = await locks.request<BotSaveResult>(SAVED_BOT_GAME_STORAGE_KEY, () => {
+      if (!matchesBotSaveRevision(readSavedBotGame(storage)?.gameState, expected)) return 'conflict';
+      if (snapshot) {
+        storage.setItem(SAVED_BOT_GAME_STORAGE_KEY, JSON.stringify(snapshot));
+      } else {
+        storage.removeItem(SAVED_BOT_GAME_STORAGE_KEY);
+      }
+      return 'saved';
+    });
+    // The native storage event only reaches other tabs.
+    if (result === 'saved' && typeof window !== 'undefined') {
+      window.dispatchEvent(new Event(BOT_SAVE_CHANGED_EVENT));
+    }
+    return result;
+  } catch {
+    return 'unavailable';
+  }
+}
+
+export function saveBotGame(
+  gameState: GameState,
+  difficulty: BotDifficulty,
+  expected: BotSaveRevision | 'empty',
+  storage: Storage | null = getDefaultStorage(),
+): Promise<BotSaveResult> {
+  const snapshot: SavedBotGameSnapshot | null = gameState.phase === 'game-over'
+    ? null
+    : { version: 1, savedAt: Date.now(), difficulty, gameState };
+  return changeBotSave(expected, snapshot, storage);
+}
+
+export function clearSavedBotGame(
+  expected: BotSaveRevision,
+  storage: Storage | null = getDefaultStorage(),
+): Promise<BotSaveResult> {
+  return changeBotSave(expected, null, storage);
 }
 
 export function describeSavedPhase(gameState: GameState): string {

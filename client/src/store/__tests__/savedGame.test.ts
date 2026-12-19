@@ -1,15 +1,19 @@
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, vi } from 'vitest';
 import { createInitialState, applyAction } from '../../game/engine';
 import { cardToString, DEFAULT_MATCH_OPTIONS } from '../../game/types';
 import { getPlayableCards } from '../../game/validation';
 import {
   SAVED_GAME_STORAGE_KEY,
+  SAVED_BOT_GAME_STORAGE_KEY,
+  clearSavedBotGame,
   clearSavedGame,
   describeSavedPhase,
   formatSavedAt,
   isValidGameState,
   isValidResumableGameState,
   loadSavedGame,
+  loadSavedBotGame,
+  saveBotGame,
   saveHostGame,
 } from '../savedGame';
 
@@ -66,6 +70,58 @@ describe('savedGame persistence', () => {
     saveHostGame(finished, storage);
     expect(loadSavedGame(storage)).toBeNull();
     expect(storage.getItem(SAVED_GAME_STORAGE_KEY)).toBeNull();
+  });
+
+  it('only updates or discards the expected solo revision and leaves the host save alone', async () => {
+    const storage = createMemoryStorage();
+    const host = createInitialState('host-save', 0);
+    const solo = createInitialState('solo-save', 1, { targetScore: 500, capotEnabled: true });
+    const advanced = applyAction(solo, solo.currentPlayer, { type: 'bid-take' });
+    const finished = { ...advanced, phase: 'game-over' as const };
+    let queue = Promise.resolve<unknown>(undefined);
+    const request = vi.fn((_key: string, update: () => unknown) => {
+      const mutation = queue.then(update);
+      queue = mutation.catch(() => {});
+      return mutation;
+    });
+    vi.stubGlobal('navigator', { locks: { request } });
+
+    try {
+      saveHostGame(host, storage);
+      await expect(saveBotGame(solo, 'casual', 'empty', storage)).resolves.toBe('saved');
+      const other = createInitialState('another-solo-save', 1);
+      await expect(Promise.all([
+        saveBotGame(advanced, 'casual', solo, storage),
+        saveBotGame(other, 'smart', solo, storage),
+      ])).resolves.toEqual(['saved', 'conflict']);
+      await expect(clearSavedBotGame(solo, storage)).resolves.toBe('conflict');
+
+      const fullStorage = {
+        ...storage,
+        setItem() { throw new Error('QuotaExceededError'); },
+      };
+      await expect(saveBotGame(other, 'smart', advanced, fullStorage)).resolves.toBe('unavailable');
+      expect(loadSavedBotGame(storage)).toMatchObject({ difficulty: 'casual', gameState: advanced });
+
+      await expect(saveBotGame(other, 'smart', advanced, storage)).resolves.toBe('saved');
+      await expect(clearSavedBotGame(advanced, storage)).resolves.toBe('conflict');
+      await expect(saveBotGame(finished, 'casual', advanced, storage)).resolves.toBe('conflict');
+      expect(loadSavedBotGame(storage)?.gameState).toEqual(other);
+
+      await expect(saveBotGame({ ...other, phase: 'game-over' }, 'smart', other, storage))
+        .resolves.toBe('saved');
+      await expect(saveBotGame(other, 'smart', other, storage)).resolves.toBe('conflict');
+      expect(loadSavedBotGame(storage)).toBeNull();
+      expect(loadSavedGame(storage)?.gameState).toEqual(host);
+
+      const malformed = JSON.stringify({ version: 1, savedAt: Date.now(), gameState: solo, difficulty: 'unknown' });
+      storage.setItem(SAVED_BOT_GAME_STORAGE_KEY, malformed);
+      expect(loadSavedBotGame(storage)).toBeNull();
+      expect(storage.getItem(SAVED_BOT_GAME_STORAGE_KEY)).toBe(malformed);
+      expect(request).toHaveBeenCalledWith(SAVED_BOT_GAME_STORAGE_KEY, expect.any(Function));
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 
   it('discards corrupted JSON or mismatched version safely', () => {
