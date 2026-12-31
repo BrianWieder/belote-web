@@ -25,6 +25,7 @@ export function GameBoard({ onReturnToLobby }: GameBoardProps) {
   const connectionStatus = useGameStore((s) => s.connectionStatus);
   const gameMode = useGameStore((s) => s.gameMode);
   const hostGameSaved = useGameStore((s) => s.hostGameSaved);
+  const botSaveStatus = useGameStore((s) => s.botSaveStatus);
   const resetConnection = useGameStore((s) => s.resetConnection);
   const twoTapPlay = useGameStore((s) => s.twoTapPlay);
   const selectedCardKey = useGameStore((s) => s.selectedCardKey);
@@ -105,6 +106,20 @@ export function GameBoard({ onReturnToLobby }: GameBoardProps) {
           <Scoreboard onLeave={isBotMode ? handleReturnToLobby : undefined} />
           {!isBotMode && <ReactionPopoverButton />}
         </div>
+
+        {isBotMode && gameState.phase !== 'game-over' && (
+          botSaveStatus === 'conflict' || botSaveStatus === 'unavailable'
+        ) && (
+          <p
+            role="status"
+            data-testid="solo-save-warning"
+            className="w-full max-w-lg rounded-xl bg-[#4b3812]/90 border border-[#d4a84b]/45 px-4 py-2 text-xs sm:text-sm text-[#f4d78b]"
+          >
+            {botSaveStatus === 'conflict'
+              ? 'The saved solo game changed. Progress in this tab is no longer being saved.'
+              : 'Solo progress couldn’t be saved in this browser. You can keep playing.'}
+          </p>
+        )}
 
         {isReconnecting && !isModalOpen && (
           <div

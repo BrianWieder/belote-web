@@ -22,12 +22,21 @@ jobs:
       - name: Install Playwright Chromium
         run: npx playwright install --only-shell chromium
         working-directory: ./client
+      - name: Install Playwright WebKit
+        run: npx playwright install --with-deps webkit
+        working-directory: ./client
+      - name: Install TURN relay
+        run: sudo apt-get install -y coturn
       - name: Run Playwright tests
         run: npx playwright test
         working-directory: ./client
+        env:
+          PLAYWRIGHT_TURN: '1'
       - uses: actions/upload-artifact@v4
         if: failure()
         with:
           name: playwright-report
-          path: client/playwright-report/
+          path: |
+            client/playwright-report/
+            client/test-results/
           retention-days: 30
