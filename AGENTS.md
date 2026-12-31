@@ -26,8 +26,11 @@ npm install
 (cd server && npm test)
 (cd server && npm run typecheck)
 
-# Run E2E tests (starts both servers automatically)
+# Run E2E tests (Chromium and WebKit, starts both servers automatically)
 (cd client && npx playwright test)
+
+# Include local TURN fallback and a relay-only match (requires coturn)
+(cd client && PLAYWRIGHT_TURN=1 npx playwright test)
 
 # Lint client
 (cd client && npm run lint)
@@ -74,7 +77,7 @@ Solo Bot Action → useBotPlayer hook → chooseBotAction()
 | `client/src/game/bot.ts` | Heuristic AI bot (Casual & Smart difficulties) |
 | `client/src/game/reactions.ts` | Bistrot table reaction definitions & cooldown constants |
 | `client/src/store/gameStore.ts` | Zustand store: connection state, game state, preferences, social & match actions |
-| `client/src/store/savedGame.ts` | Host match `localStorage` persistence, validation, and resume helpers |
+| `client/src/store/savedGame.ts` | Separate host and solo saves, snapshot validation, and Web Locks for cross-tab solo updates |
 | `client/src/store/playerName.ts` | Local player display name sanitization & persistence |
 | `client/src/store/preferences.ts` | UI preference persistence (2-tap card confirmation) |
 | `client/src/networking/peer.ts` | Native WebRTC `RTCPeerConnection` + `RTCDataChannel` manager & ICE server fetching |
@@ -101,7 +104,7 @@ Solo Bot Action → useBotPlayer hook → chooseBotAction()
 ```
 ErrorBoundary (main.tsx)
 └── App (usePeer & useBotPlayer live here)
-    ├── Lobby (room creation/joining, invite links, match options, host resume, solo bot)
+    ├── Lobby (room creation/joining, invite links, match options, host and solo resume, solo bot)
     └── GameBoard (shown when gameState exists)
         ├── Scoreboard (top bar, configurable target score 500/1000/1500, 2-tap & mute toggles)
         │   ├── RulesModal (rules cheat sheet)
@@ -118,6 +121,8 @@ ErrorBoundary (main.tsx)
 
 ## Gotchas
 
+- **Match compatibility.** Bump `MATCH_VERSION` in `client/src/networking/signaling.ts` when changing peer messages or deterministic rules.
+- **Opening recovery.** `confirm-join` acknowledges the guest token. The reconnect grace window applies once `peer-connected` reserves the opening or the guest confirms receipt. A guest can then recover a missing deal from the host snapshot.
 - **`usePeer` must be in App.tsx**, not Lobby. If it's in Lobby, the peer connection is destroyed when Lobby unmounts (on game start), breaking guest→host communication.
 - **Generation guards in `peer.ts`.** Every `RTCPeerConnection` / `RTCDataChannel` callback and async signaling step is guarded by a monotonic `generation` counter so torn-down or replaced connections cannot clobber a newer peer during reconnects or StrictMode remounts.
 - **React StrictMode** double-mounts components in dev. Effects with cleanup that destroy global resources (like peer connections) must account for this.

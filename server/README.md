@@ -40,14 +40,18 @@ npm test           # Run server unit tests
 
 ### Socket.io Events
 
+The host and guest must supply matching positive integer `matchVersion` values. Older clients that omit the field can play together using the implicit version `0`. Deploy the version-aware server before updating the clients.
+
+The server holds seats for up to two minutes after a signaling disconnect once the room has started. The host can start the room by reserving the opening deal through `peer-connected`. Otherwise the guest starts it by confirming receipt of the deal. Until then, a guest disconnect frees the seat and a host disconnect closes the room.
+
 | Event | Direction | Payload | Description |
 |-------|-----------|---------|-------------|
-| `create-room` | Client -> Server | `--` or `{ attemptId? }` | Cleans up any prior room for this socket, creates a room (optionally tagged with `attemptId` for timeout cleanup), returns `{ code, reconnectToken }` or `{ error }` if at capacity |
-| `join-room` | Client -> Server | `code: string` or `{ code, attemptId? }` | Validates code format and provisionally joins a room (rejects self-join; idempotent for same guest socket), returns `{ success, error?, reconnectToken? }` |
-| `confirm-join` | Client -> Server | `code: string` or `{ code, attemptId? }` | Confirms a provisional guest seat after receiving the `join-room` acknowledgement so disconnects preserve the room for the 2-minute grace window |
+| `create-room` | Client -> Server | `--` or `{ attemptId?, matchVersion? }` | Replaces the socket's prior room. Returns `{ code, reconnectToken, matchVersion }` or `{ error }`. The optional `attemptId` scopes cleanup after a timeout. |
+| `join-room` | Client -> Server | `code: string` or `{ code, attemptId?, matchVersion? }` | Checks the code and version before assigning a provisional guest seat. Rejects self-joins and allows retries by the same guest socket. Returns `{ success, error?, reconnectToken?, matchVersion? }`. |
+| `confirm-join` | Client -> Server | `code: string` or `{ code, attemptId? }` | Records that the guest received the token and protects the seat from late `cancel-join` requests. The room remains unstarted. |
 | `cancel-join` | Client -> Server | `code: string` or `{ code, attemptId? }` | Releases a matching provisional guest join after a client-side join timeout so the room returns to open lobby state |
 | `rejoin-room` | Client -> Server | `{ code, role, token, passive?, retry?, failedNegotiationId? }` | Rejoins an active room within the 2-minute disconnect grace window. Acknowledges with `{ success, error?, role?, peerPresent?, alreadyNegotiating?, negotiationId? }`. Pass `passive: true` to restore a signaling seat while the data channel is still open without triggering renegotiation, `retry: true` when retrying after a missed acknowledgement, and `failedNegotiationId` when a replacement peer failed locally and requires a fresh negotiation. Clients check `peerPresent`, `alreadyNegotiating`, and `negotiationId` before creating a WebRTC peer: if `!peerPresent`, wait for `peer-reconnected`; if `peerPresent` and `!alreadyNegotiating` (or if `negotiationId` has not yet been initialized locally), start a fresh peer for `role`; if already initialized for that `negotiationId`, keep the in-progress negotiation |
-| `peer-connected` | Client -> Server | `code: string` or `{ code, negotiationId? }` | Marks the active renegotiation complete once the WebRTC data channel opens so a later drop on the same socket pair starts a fresh negotiation; acknowledges `{ ok }` |
+| `peer-connected` | Client -> Server | `code: string` or `{ code, negotiationId?, reserveOpening? }` | The host sends `reserveOpening: true` with the current negotiation ID after the guest confirms its seat and before sending the deal. The server replies `{ ok, openingSupported: true }`. Guest confirmation and later negotiation completions receive `{ ok }`. |
 | `leave-room` | Client -> Server | `--`, `{ createAttemptId }`, or `{ code, role, token }` | Explicitly leaves and closes the room (unscoped closes all rooms for this socket; `{ createAttemptId }` cancels a timed-out room creation; `{ code, role, token }` scopes closure to a specific room or cancels a provisional guest join). Acknowledges `{ ok }` |
 | `peer-joined` | Server -> Host | `{ socketId }` | Notifies the host that a guest has joined |
 | `peer-join-cancelled` | Server -> Host | -- | Notifies the host that a timed-out or disconnected provisional guest join was released |
