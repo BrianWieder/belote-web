@@ -15,6 +15,25 @@ import {
   type PlayerRole,
 } from './rooms.js';
 
+interface CreateRoomResponse {
+  code?: string;
+  reconnectToken?: string;
+  matchVersion?: number;
+  error?: string;
+}
+
+interface JoinRoomResponse {
+  success: boolean;
+  reconnectToken?: string;
+  matchVersion?: number;
+  error?: string;
+}
+
+function parseMatchVersion(value: unknown): number | null {
+  if (value === undefined) return 0; // Clients shipped before version checks.
+  return typeof value === 'number' && Number.isSafeInteger(value) && value > 0 ? value : null;
+}
+
 function parseRoomCodeAndAttempt(input: unknown): {
   code: string | null;
   attemptId?: string;
@@ -45,37 +64,30 @@ export function setupSignaling(io: Server): void {
       'create-room',
       (
         arg1?:
-          | { attemptId?: unknown }
-          | ((data: {
-              code?: string;
-              reconnectToken?: string;
-              error?: string;
-            }) => void),
-        arg2?: (data: {
-          code?: string;
-          reconnectToken?: string;
-          error?: string;
-        }) => void,
+          | { attemptId?: unknown; matchVersion?: unknown }
+          | ((data: CreateRoomResponse) => void),
+        arg2?: (data: CreateRoomResponse) => void,
       ) => {
         const callback = typeof arg1 === 'function' ? arg1 : arg2;
+        const request = typeof arg1 === 'object' && arg1 !== null && !Array.isArray(arg1)
+          ? arg1
+          : undefined;
         const attemptId =
-          typeof arg1 === 'object' &&
-          arg1 !== null &&
-          !Array.isArray(arg1) &&
-          typeof arg1.attemptId === 'string' &&
-          arg1.attemptId.length > 0
-            ? arg1.attemptId
+          typeof request?.attemptId === 'string' && request.attemptId.length > 0
+            ? request.attemptId
             : undefined;
 
-        const respond = (data: {
-          code?: string;
-          reconnectToken?: string;
-          error?: string;
-        }) => {
+        const respond = (data: CreateRoomResponse) => {
           if (typeof callback === 'function') {
             callback(data);
           }
         };
+
+        const matchVersion = parseMatchVersion(request?.matchVersion);
+        if (matchVersion === null) {
+          respond({ error: 'Invalid match version' });
+          return;
+        }
 
         // Clean up any existing room(s) owned by or containing this socket first
         const removed = removePlayerFromRooms(socket.id);
@@ -89,14 +101,14 @@ export function setupSignaling(io: Server): void {
           io.in(oldCode).socketsLeave(oldCode);
         }
 
-        const room = createRoom(socket.id, { attemptId });
+        const room = createRoom(socket.id, { attemptId, matchVersion });
         if (!room) {
           respond({ error: 'Unable to create room. Server is at capacity.' });
           return;
         }
 
         socket.join(room.code);
-        respond({ code: room.code, reconnectToken: room.hostToken });
+        respond({ code: room.code, reconnectToken: room.hostToken, matchVersion });
         console.log(`Room created: ${room.code} by ${socket.id}`);
       },
     );
@@ -105,17 +117,9 @@ export function setupSignaling(io: Server): void {
       'join-room',
       (
         payload: unknown,
-        callback?: (data: {
-          success: boolean;
-          error?: string;
-          reconnectToken?: string;
-        }) => void,
+        callback?: (data: JoinRoomResponse) => void,
       ) => {
-        const respond = (data: {
-          success: boolean;
-          error?: string;
-          reconnectToken?: string;
-        }) => {
+        const respond = (data: JoinRoomResponse) => {
           if (typeof callback === 'function') {
             callback(data);
           }
@@ -128,6 +132,24 @@ export function setupSignaling(io: Server): void {
           return;
         }
 
+        const matchVersion = parseMatchVersion(
+          typeof payload === 'object' && payload !== null
+            ? (payload as { matchVersion?: unknown }).matchVersion
+            : undefined,
+        );
+        if (matchVersion === null) {
+          respond({ success: false, error: 'Invalid match version' });
+          return;
+        }
+        const existingRoom = getRoom(normalizedCode);
+        if (existingRoom && existingRoom.matchVersion !== matchVersion) {
+          respond({
+            success: false,
+            error: 'Your browsers are running different game versions. Both players should refresh, then create a new table.',
+          });
+          return;
+        }
+
         const room = joinRoom(normalizedCode, socket.id, Date.now(), attemptId);
         if (!room || !room.hostSocketId || !room.guestToken) {
           respond({ success: false, error: 'Room not found or full' });
@@ -135,7 +157,7 @@ export function setupSignaling(io: Server): void {
         }
 
         socket.join(room.code);
-        respond({ success: true, reconnectToken: room.guestToken });
+        respond({ success: true, reconnectToken: room.guestToken, matchVersion });
 
         // Notify host that guest joined
         io.to(room.hostSocketId).emit('peer-joined', { socketId: socket.id });

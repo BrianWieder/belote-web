@@ -70,6 +70,15 @@ const MAX_LEAVE_RETRY_ATTEMPTS = 3;
 const LEAVE_RETRY_DELAY_MS = 500;
 const LEAVE_DELIVERY_DEADLINE_MS = 10_000;
 
+// Bump this when a change affects peer messages or deterministic game rules.
+export const MATCH_VERSION = 1;
+
+export class SignalingVersionError extends Error {
+  constructor() {
+    super('The signaling server needs an update before this match can start. Please try again shortly.');
+  }
+}
+
 export type PlayerRole = 'host' | 'guest';
 
 export interface CreateRoomResult {
@@ -419,11 +428,11 @@ export async function createRoom(
   const attemptId = String(++createAttemptCounter);
   latestCreateAttemptId = attemptId;
   const data = await emitWithTimeout<
-    { code?: string; reconnectToken?: string; error?: string } | undefined
+    { code?: string; reconnectToken?: string; matchVersion?: number; error?: string } | undefined
   >(
     s,
     'create-room',
-    [{ attemptId }],
+    [{ attemptId, matchVersion: MATCH_VERSION }],
     timeoutMs,
     'Creating room timed out',
     'Disconnected while creating room',
@@ -449,6 +458,12 @@ export async function createRoom(
   );
 
   if (data?.code) {
+    if (data.matchVersion !== MATCH_VERSION) {
+      if (latestCreateAttemptId === attemptId && s.connected) {
+        s.emit('leave-room', { createAttemptId: attemptId });
+      }
+      throw new SignalingVersionError();
+    }
     return {
       code: data.code,
       reconnectToken: data.reconnectToken ?? '',
@@ -475,10 +490,10 @@ export async function joinRoom(
     }
   };
 
-  const data = await emitWithTimeout<JoinRoomResult>(
+  const data = await emitWithTimeout<JoinRoomResult & { matchVersion?: number }>(
     s,
     'join-room',
-    [{ code, attemptId }],
+    [{ code, attemptId, matchVersion: MATCH_VERSION }],
     timeoutMs,
     'Joining room timed out',
     'Disconnected while joining room',
@@ -490,18 +505,25 @@ export async function joinRoom(
     },
   );
 
-  if (data?.success && s.connected && latestJoinAttemptByRoom.get(normalizedKey) === attemptId) {
+  if (!data?.success) return data ?? { success: false };
+  if (data.matchVersion !== MATCH_VERSION) {
+    emitScopedCancel();
+    throw new SignalingVersionError();
+  }
+
+  const result = { success: true, reconnectToken: data.reconnectToken };
+  if (s.connected && latestJoinAttemptByRoom.get(normalizedKey) === attemptId) {
     if (isCurrent && !isCurrent()) {
       // The caller's session moved on before the join ACK arrived: release the
       // provisional seat with a scoped cancel-join instead of confirming it.
       emitScopedCancel();
-      return data;
+      return result;
     }
     // Confirm the provisional guest seat scoped to this attemptId so a late ACK
     // for an earlier attempt can never confirm a newer join attempt on the same socket.
     s.emit('confirm-join', { code, attemptId });
   }
-  return data;
+  return result;
 }
 
 export function rejoinRoom(

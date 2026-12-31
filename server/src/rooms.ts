@@ -4,6 +4,7 @@ export type PlayerRole = 'host' | 'guest';
 
 export interface Room {
   code: string;
+  matchVersion: number;
   hostSocketId: string | null;
   guestSocketId: string | null;
   hostToken: string;
@@ -125,6 +126,7 @@ export interface CreateRoomOptions {
   codeGenerator?: () => string;
   now?: () => number;
   attemptId?: string;
+  matchVersion?: number;
 }
 
 export function createRoom(
@@ -137,6 +139,7 @@ export function createRoom(
     codeGenerator = generateCode,
     now = Date.now,
     attemptId,
+    matchVersion = 0,
   } = options;
 
   // Ensure a single host socket cannot accumulate multiple rooms
@@ -165,6 +168,7 @@ export function createRoom(
 
   const room: Room = {
     code,
+    matchVersion,
     hostSocketId,
     guestSocketId: null,
     hostToken: generateToken(),
