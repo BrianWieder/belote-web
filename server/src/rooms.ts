@@ -262,6 +262,7 @@ export function markNegotiationComplete(
   code: string,
   socketId: string,
   negotiationId?: number,
+  reserveOpening = false,
 ): boolean {
   const normalized = normalizeRoomCode(code);
   if (!normalized) return false;
@@ -270,12 +271,16 @@ export function markNegotiationComplete(
   if (room.hostSocketId !== socketId && room.guestSocketId !== socketId) {
     return false;
   }
+  if (reserveOpening && (
+    room.hostSocketId !== socketId || !room.guestConfirmed || negotiationId !== room.negotiationId
+  )) {
+    return false;
+  }
 
-  // Initial setup transitions `hasStarted` only when the current guest confirms
-  // receipt and initialization from `sync-seed` / `resume-game`, keeping failed
-  // pre-start connections retryable for the lobby room.
   if (!room.hasStarted) {
-    if (room.guestSocketId !== socketId) {
+    // The host can reserve both seats before sending the deal once the guest
+    // has acknowledged their seat. Older clients only confirm on guest receipt.
+    if (!reserveOpening && room.guestSocketId !== socketId) {
       return false;
     }
     if (negotiationId !== undefined && negotiationId !== room.negotiationId) {

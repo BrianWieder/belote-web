@@ -378,6 +378,23 @@ describe('signaling', () => {
     (flushedLeaves[0].args[1] as (ack: { ok: boolean }) => void)({ ok: true });
   });
 
+  it('distinguishes rejected opening reservations from legacy server responses', async () => {
+    const sock = getSocket() as unknown as MockSocket;
+    sock.connected = true;
+    const reserve = async (ack: { ok: boolean; openingSupported?: true }) => {
+      const response = confirmPeerConnected('ABCD', 0, 1_000, { reserveOpening: true });
+      const request = sock.emitted.at(-1)!;
+      expect(request.event).toBe('peer-connected');
+      expect(request.args[0]).toEqual({ code: 'ABCD', negotiationId: 0, reserveOpening: true });
+      (request.args[1] as (data: unknown) => void)(ack);
+      return response;
+    };
+
+    await expect(reserve({ ok: false })).resolves.toBe('ambiguous');
+    await expect(reserve({ ok: false, openingSupported: true })).resolves.toBe('rejected');
+    await expect(reserve({ ok: true, openingSupported: true })).resolves.toBe('confirmed');
+  });
+
   it('keeps credentialed leave-room pending across timeout until ACKed, then disconnects if requested', () => {
     const sock = getSocket() as unknown as MockSocket;
     sock.connected = true;

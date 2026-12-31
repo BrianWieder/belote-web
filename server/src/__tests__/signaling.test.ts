@@ -343,6 +343,41 @@ describe('signaling', () => {
     });
   });
 
+  it('preserves a host-reserved opening before guest receipt and allows token-based rejoin', () => {
+    const host = new MockSocket('host-1');
+    const guest = new MockSocket('guest-1');
+    const reconnectedGuest = new MockSocket('guest-2');
+    for (const socket of [host, guest, reconnectedGuest]) io.connect(socket);
+
+    let code = '';
+    let guestToken = '';
+    host.trigger('create-room', (res: { code: string }) => { code = res.code; });
+    guest.trigger('join-room', code, (res: { reconnectToken: string }) => {
+      guestToken = res.reconnectToken;
+    });
+    const reserveOpening = (negotiationId: number, ok: boolean) => {
+      host.trigger('peer-connected', { code, negotiationId, reserveOpening: true }, (res: unknown) => {
+        assert.deepEqual(res, { ok, openingSupported: true });
+      });
+    };
+
+    reserveOpening(0, false);
+    guest.trigger('confirm-join', code);
+    reserveOpening(1, false);
+    assert.equal(getRoom(code)?.hasStarted, false);
+    reserveOpening(0, true);
+    guest.trigger('disconnect');
+    assert.equal(getRoom(code)?.guestSocketId, null);
+
+    reconnectedGuest.trigger('rejoin-room', {
+      code, role: 'guest', token: guestToken,
+    }, (res: { success: boolean; negotiationId: number }) => {
+      assert.equal(res.success, true);
+      assert.equal(res.negotiationId, 1);
+    });
+    assert.equal(getRoom(code)?.guestSocketId, reconnectedGuest.id);
+  });
+
   it('preserves active room on unexpected disconnect and allows rejoin-room', () => {
     const host = new MockSocket('host-1');
     const guest = new MockSocket('guest-1');
