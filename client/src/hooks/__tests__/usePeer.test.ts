@@ -314,12 +314,38 @@ describe('usePeer guest initial setup confirmation', () => {
     }
   });
 
+  it('starts a fresh join on Retry if the first peer never opened and the room stayed unstarted', async () => {
+    vi.useFakeTimers();
+    try {
+      const api = usePeer();
+      await api.joinGame('ABCD');
+      mocks.rejoinRoom.mockResolvedValue({ success: false, error: 'Game has not started' });
+      mocks.emitStatus('disconnected');
+      await vi.advanceTimersByTimeAsync(18_000);
+      expect(useGameStore.getState().connectionError).toMatch(/retry/i);
+
+      mocks.rejoinRoom.mockClear();
+      await api.joinGame('ABCD');
+      expect(mocks.rejoinRoom).not.toHaveBeenCalled();
+      expect(mocks.joinRoom).toHaveBeenCalledTimes(2);
+      expect(mocks.createPeer).toHaveBeenCalledTimes(2);
+      expect(mocks.createPeer).toHaveBeenLastCalledWith(false, 'ABCD', { negotiationId: 0 });
+      expect(useGameStore.getState().connectionError).toBeNull();
+    } finally {
+      mocks.rejoinRoom.mockReset();
+      vi.useRealTimers();
+    }
+  });
+
   it('keeps the joining screen and retries with the same seat when opening recovery times out', async () => {
     vi.useFakeTimers();
     try {
       const api = usePeer();
       await api.joinGame('ABCD');
-      mocks.rejoinRoom.mockResolvedValueOnce({ success: true, peerPresent: false });
+      // The first probe can arrive before the host reserves the room.
+      mocks.rejoinRoom
+        .mockResolvedValueOnce({ success: false, error: 'Game has not started' })
+        .mockResolvedValueOnce({ success: true, peerPresent: false });
       mocks.emitStatus('disconnected');
       await vi.advanceTimersByTimeAsync(18_000);
 

@@ -232,6 +232,7 @@ export function usePeer() {
 
   useEffect(() => {
     let pendingHostOpening: { sessionId: number } | null = null;
+    let unstartedGuestAttempt: number | null = null;
 
     const isWaitingForOpening = (store = useGameStore.getState()) =>
       !store.isHost &&
@@ -254,7 +255,13 @@ export function usePeer() {
       if (useGameStore.getState().gameState) {
         setConnectionStatus('disconnected');
       } else {
-        setConnectionError(openingError);
+        // Retry must use join-room to trigger a new offer if the host never
+        // reserved the opening. An unknown outcome still needs the seat token.
+        setConnectionError(
+          unstartedGuestAttempt === attemptId && openingError === OPENING_RECOVERY_ERROR
+            ? 'The match did not start. Retry to join the table again.'
+            : openingError,
+        );
         setConnectionStatus('connecting');
       }
     };
@@ -423,6 +430,7 @@ export function usePeer() {
             // Rejoin can race with the opening reservation or initial guest confirmation.
             // Keep retrying within the existing deadline.
             if ((isHost || isWaitingForOpening(latest)) && result.error === 'Game has not started') {
+              if (!isHost) unstartedGuestAttempt = attemptId;
               scheduleSignalingRetry(attemptId, true, failedNegotiationId);
               return;
             }
@@ -431,6 +439,7 @@ export function usePeer() {
             return;
           }
 
+          if (unstartedGuestAttempt === attemptId) unstartedGuestAttempt = null;
           if (result.peerPresent) {
             const negotiationId = result.negotiationId ?? null;
             // Always ignore acknowledgements for negotiations older than our active one.
@@ -1377,6 +1386,8 @@ export function usePeer() {
         activeNegotiationIdRef.current = negotiationId;
       }
 
+      // A peer-reconnected event also proves the room was reserved.
+      unstartedGuestAttempt = null;
       ensureReconnectDeadline();
       const initialSignals = consumePendingFutureSignals(
         activeNegotiationIdRef.current,
