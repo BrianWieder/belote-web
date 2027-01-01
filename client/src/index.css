@@ -253,6 +253,13 @@ input:focus-visible {
   border: 1px solid rgba(212, 168, 75, 0.42);
 }
 
+@keyframes fan-out {
+  from {
+    opacity: 0;
+    transform: translate(0, 18px) rotate(0deg);
+  }
+}
+
 @media (prefers-reduced-motion: reduce) {
   *,
   *::before,

@@ -1,6 +1,7 @@
 import { useGame } from '../hooks/useGame';
 import { useGameStore } from '../store/gameStore';
 import { Card, SuitButton } from './Card';
+import { describeCard } from './suits';
 import type { Suit } from '../game/types';
 
 const ALL_SUITS: Suit[] = ['hearts', 'diamonds', 'clubs', 'spades'];
@@ -17,6 +18,13 @@ export function BiddingUI() {
   const isForced = gameState.phase === 'bidding-forced';
   const trumpCard = gameState.trumpCard;
   const jackForced = isRound1 && trumpCard?.rank === 'J';
+  const turn = isMyTurn
+    ? isForced ? 'You must choose trump' : jackForced ? 'You must take' : 'Your turn to bid'
+    : isForced
+      ? `Waiting for ${oppName} to choose trump...`
+      : jackForced
+        ? `Jack turned up — ${oppName} must take`
+        : `Waiting for ${oppName} to bid...`;
 
   return (
     <div className="tapis-ring rounded-2xl px-6 py-5 sm:px-9 sm:py-6 flex flex-col items-center gap-4 max-w-md w-full">
@@ -43,24 +51,30 @@ export function BiddingUI() {
         </p>
       )}
 
-      {isMyTurn ? (
-        <div className="flex flex-col items-center gap-3 w-full">
-          <p
-            data-testid="your-turn-to-bid"
-            className="font-display text-base sm:text-lg font-semibold text-[#e3ba62]"
-          >
-            {isForced
-              ? 'You must choose trump'
-              : jackForced
-                ? 'You must take'
-                : 'Your turn to bid'}
-          </p>
+      <div role="status" aria-atomic="true">
+        {trumpCard && (
+          <span id="bid-proposal" className="sr-only">
+            {isRound1 ? 'Proposed trump' : 'Turned-down card'} is the {describeCard(trumpCard)}.{' '}
+          </span>
+        )}
+        <p
+          data-testid={isMyTurn ? 'your-turn-to-bid' : 'waiting-for-opponent'}
+          className={isMyTurn
+            ? 'font-display text-base sm:text-lg font-semibold text-[#e3ba62]'
+            : 'text-sm text-[#a4bba9] text-center'}
+        >
+          {turn}
+        </p>
+      </div>
 
+      {isMyTurn && (
+        <div className="flex flex-col items-center gap-3 w-full">
           {isRound1 && (
             <div className="flex items-center justify-center gap-3">
               <button
                 type="button"
                 data-testid="bid-take"
+                aria-describedby="bid-proposal"
                 onClick={bidTake}
                 disabled={!isConnected}
                 className="btn-brass font-semibold py-2.5 px-7 rounded-xl cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed"
@@ -71,6 +85,7 @@ export function BiddingUI() {
                 <button
                   type="button"
                   data-testid="bid-pass"
+                  aria-describedby="bid-proposal"
                   onClick={bidPass}
                   disabled={!isConnected}
                   className="btn-slate font-semibold py-2.5 px-7 rounded-xl cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed"
@@ -120,17 +135,6 @@ export function BiddingUI() {
             </div>
           )}
         </div>
-      ) : (
-        <p
-          data-testid="waiting-for-opponent"
-          className="text-sm text-[#a4bba9] text-center"
-        >
-          {isForced
-            ? `Waiting for ${oppName} to choose trump...`
-            : jackForced
-              ? `Jack turned up — ${oppName} must take`
-              : `Waiting for ${oppName} to bid...`}
-        </p>
       )}
     </div>
   );

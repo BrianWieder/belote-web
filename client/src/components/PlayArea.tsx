@@ -3,7 +3,7 @@ import { motion, useReducedMotion } from 'framer-motion';
 import { useGame } from '../hooks/useGame';
 import { useGameStore } from '../store/gameStore';
 import { Card, SuitIcon } from './Card';
-import { SUIT_NAMES, isRedSuit } from './suits';
+import { SUIT_NAMES, describeCard, isRedSuit } from './suits';
 import type { PlayerID } from '../game/types';
 
 export function PlayArea() {
@@ -69,8 +69,10 @@ export function PlayArea() {
 
   // Keep the resolved trick visible on the baize until the next lead is played.
   const displayTrickIndex = showingLastTrick ? trickCount - 1 : trickCount;
-  const displayCards = showingLastTrick ? lastTrick!.cards : trick.cards;
-  const winner = showingLastTrick ? (lastTrick!.winner ?? null) : null;
+  const displayedTrick = showingLastTrick ? lastTrick : trick;
+  const { cards: displayCards, leader, winner } = displayedTrick;
+  const lead = displayCards[leader];
+  const reply = displayCards[leader === 0 ? 1 : 0];
 
   const isMyTurn = gameState.currentPlayer === localPlayer;
   const trumpSuit = gameState.trumpSuit;
@@ -225,8 +227,7 @@ export function PlayArea() {
                         decorative
                       />
                       <span className="sr-only">
-                        {lastTrickOppCard.rank} of {SUIT_NAMES[lastTrickOppCard.suit]}
-                        {trumpSuit && lastTrickOppCard.suit === trumpSuit ? ', trump' : ''}
+                        {describeCard(lastTrickOppCard, trumpSuit)}
                       </span>
                     </>
                   )}
@@ -253,8 +254,7 @@ export function PlayArea() {
                         decorative
                       />
                       <span className="sr-only">
-                        {lastTrickMyCard.rank} of {SUIT_NAMES[lastTrickMyCard.suit]}
-                        {trumpSuit && lastTrickMyCard.suit === trumpSuit ? ', trump' : ''}
+                        {describeCard(lastTrickMyCard, trumpSuit)}
                       </span>
                     </>
                   )}
@@ -327,28 +327,28 @@ export function PlayArea() {
 
       {/* Turn & trick tally footer */}
       <div className="flex flex-col items-center gap-0.5 text-xs">
-        {showingLastTrick ? (
-          <div className="text-center">
+        <div role="status" aria-atomic="true" className="text-center">
+          {lead && (
+            <span className="sr-only">
+              {leader === localPlayer ? 'You' : oppLabel} led the {describeCard(lead, trumpSuit)}.{' '}
+              {reply && `${leader === localPlayer ? oppLabel : 'You'} played the ${describeCard(reply, trumpSuit)}. `}
+            </span>
+          )}
+          {showingLastTrick && (
             <span className="text-[#a4bba9]">
               Last trick won by {winner === localPlayer ? myLowerName : oppLowerName}.{' '}
             </span>
-            <span
-              className={`font-semibold ${
-                isMyTurn ? 'text-[#e3ba62]' : 'text-[#a4bba9]'
-              }`}
-            >
-              {isMyTurn ? 'Your turn to lead' : `${oppLabel} leads next`}
-            </span>
-          </div>
-        ) : (
-          <div
-            className={`font-medium ${
+          )}
+          <span
+            className={`${showingLastTrick ? 'font-semibold' : 'font-medium'} ${
               isMyTurn ? 'text-[#e3ba62]' : 'text-[#a4bba9]'
             }`}
           >
-            {isMyTurn ? 'Your turn to play' : `${oppLabel}'s turn`}
-          </div>
-        )}
+            {showingLastTrick
+              ? isMyTurn ? 'Your turn to lead' : `${oppLabel} leads next`
+              : isMyTurn ? 'Your turn to play' : `${oppLabel}'s turn`}
+          </span>
+        </div>
 
         <div className="flex items-center gap-4 text-[11px] text-[#73907c] tabular-nums">
           <span>

@@ -1,4 +1,7 @@
 import { test, expect, type Page, type BrowserContext } from '@playwright/test';
+import { chooseBotAction } from '../src/game/bot';
+import { applyAction, createInitialState } from '../src/game/engine';
+import { SAVED_GAME_STORAGE_KEY } from '../src/store/savedGame';
 
 declare global {
   interface Window {
@@ -87,6 +90,33 @@ test.describe('In-place WebRTC reconnection', () => {
     await guestContext.setOffline(false).catch(() => {});
     await hostContext.close();
     await guestContext.close();
+  });
+
+  test('a reconnecting guest can leave a tall round summary in landscape', async () => {
+    let gameState = createInitialState('mobile6', 1);
+    while (gameState.phase !== 'round-over') {
+      const player = gameState.currentPlayer;
+      gameState = applyAction(gameState, player, chooseBotAction(gameState, player));
+    }
+    await hostPage.addInitScript(({ key, gameState }) => {
+      localStorage.setItem(key, JSON.stringify({ version: 1, savedAt: Date.now(), gameState }));
+    }, { key: SAVED_GAME_STORAGE_KEY, gameState });
+    await hostPage.goto('/');
+    await hostPage.getByTestId('player-name-input').fill('LongPlayerNameOnDuty');
+    await hostPage.getByTestId('resume-game').click();
+    const code = (await hostPage.getByTestId('room-code').innerText()).trim();
+    await trackPeerConnections(guestPage);
+    await guestPage.setViewportSize({ width: 568, height: 320 });
+    await guestPage.goto(`/?join=${code}`);
+    const dialog = guestPage.getByTestId('round-summary');
+    await expect(dialog).toContainText('Belote & Rebelote', { timeout: 15_000 });
+    await guestContext.setOffline(true);
+    await guestPage.evaluate(() => {
+      for (const pc of window.__testPeerConnections ?? []) pc.close();
+    });
+    await expect(dialog.getByRole('status')).toContainText('Reconnecting');
+    await dialog.getByRole('button', { name: 'Return to lobby' }).click();
+    await expect(guestPage.getByTestId('create-room')).toBeVisible();
   });
 
   test('recovers when the first connection closes before the guest receives the deal', async () => {

@@ -1,4 +1,4 @@
-import type { Suit } from '../game/types';
+import type { Card, Suit } from '../game/types';
 
 export const SUIT_NAMES: Record<Suit, string> = {
   hearts: 'Hearts',
@@ -9,4 +9,8 @@ export const SUIT_NAMES: Record<Suit, string> = {
 
 export function isRedSuit(suit: Suit): boolean {
   return suit === 'hearts' || suit === 'diamonds';
+}
+
+export function describeCard(card: Card, trumpSuit?: Suit | null): string {
+  return `${card.rank} of ${SUIT_NAMES[card.suit]}${card.suit === trumpSuit ? ', trump' : ''}`;
 }
