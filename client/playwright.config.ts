@@ -40,11 +40,11 @@ export default defineConfig({
     {
       command: 'npm run dev -- --port 4173 --strictPort',
       url: clientUrl,
-      env: { VITE_SERVER_URL: serverUrl },
+      env: { VITE_SERVER_URL: serverUrl, VITE_SENTRY_DSN: '' },
       reuseExistingServer,
     },
     {
-      command: 'npm start',
+      command: 'npm run build && npm start',
       url: `${serverUrl}/health`,
       env: { PORT: '3101', CLIENT_URL: clientUrl },
       cwd: '../server',

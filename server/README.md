@@ -4,11 +4,13 @@ Lightweight signaling server for WebRTC peer connection establishment. Handles r
 
 ## Development
 
+Install dependencies with `npm ci` at the repository root using Node.js 24. Run these commands from `server/`.
+
 ```bash
 npm run dev        # Start with hot reload (tsx watch) on port 3001
-npm start          # Start without watch
 npm run typecheck  # TypeScript check without emitting
 npm run build      # Compile TypeScript to dist/
+npm start          # Run the compiled dist/index.js after building
 npm test           # Run server unit tests
 ```
 
