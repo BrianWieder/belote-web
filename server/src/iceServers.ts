@@ -1,3 +1,5 @@
+import { createHmac, randomBytes } from 'node:crypto';
+
 export interface IceServerConfig {
   urls: string | string[];
   username?: string;
@@ -20,9 +22,11 @@ interface CachedIceServers {
 }
 
 let cache: CachedIceServers | null = null;
+let inFlight: { key: string; request: Promise<IceServerConfig[]> } | null = null;
 
 export function clearIceServersCache(): void {
   cache = null;
+  inFlight = null;
 }
 
 function cloneIceServers(servers: readonly IceServerConfig[]): IceServerConfig[] {
@@ -150,9 +154,39 @@ export interface GetIceServersOptions {
   cacheTtlMs?: number;
 }
 
+export interface IceServerResult {
+  iceServers: IceServerConfig[];
+  /** Remaining cache budget at issue time. Zero means no reuse. */
+  maxAgeMs: number;
+}
+
+const EXPIRY_MARGIN_MS = 30_000;
+
+async function fetchMetered(
+  domain: string, apiKey: string, fetchImpl: typeof fetch, timeoutMs: number,
+): Promise<IceServerConfig[]> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  timer.unref?.();
+  try {
+    const url = `https://${domain}/api/v1/turn/credentials?apiKey=${encodeURIComponent(apiKey)}`;
+    const response = await fetchImpl(url, { signal: controller.signal, redirect: 'error' });
+    if (!response.ok) throw new Error('Metered request failed');
+    const payload: unknown = await response.json();
+    const validEntries = Array.isArray(payload) ? payload.filter(isValidIceServer) : [];
+    if (!validEntries.some((s) => s.username && s.credential &&
+      [s.urls].flat().some((url) => /^turns?:/i.test(url)))) {
+      throw new Error('Metered returned no TURN credentials');
+    }
+    return mergeWithDefaultStun(validEntries);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 export async function getIceServers(
   options: GetIceServersOptions = {},
-): Promise<IceServerConfig[]> {
+): Promise<IceServerResult> {
   const {
     env = process.env,
     fetchImpl = fetch,
@@ -160,63 +194,62 @@ export async function getIceServers(
     timeoutMs = DEFAULT_FETCH_TIMEOUT_MS,
     cacheTtlMs = DEFAULT_CACHE_TTL_MS,
   } = options;
+  const stun = cloneIceServers(DEFAULT_STUN_SERVERS);
+  const secret = env.TURN_SHARED_SECRET?.trim();
+  const urls = env.TURN_URLS?.split(',').map((url) => url.trim()).filter(Boolean);
+  if (secret || urls?.length) {
+    // coturn TURN REST API. A random identifier keeps the seat token off the relay.
+    const ttl = Number(env.TURN_TTL_SECONDS?.trim() || 3600);
+    if (!secret || !urls?.length || !urls.every((url) => /^turns?:[^\s]+$/i.test(url)) ||
+        !Number.isInteger(ttl) || ttl < 60 || ttl > 86400) {
+      console.warn('Invalid TURN URL, shared secret or TTL configuration. Using STUN only.');
+      return { iceServers: stun, maxAgeMs: 0 };
+    }
+    const expiresAt = Math.floor(now() / 1000) + ttl;
+    const username = `${expiresAt}:${randomBytes(12).toString('hex')}`;
+    const credential = createHmac('sha1', secret).update(username).digest('base64');
+    return {
+      iceServers: [...stun, { urls, username, credential }],
+      maxAgeMs: Math.max(0, Math.min(cacheTtlMs, expiresAt * 1000 - now() - EXPIRY_MARGIN_MS)),
+    };
+  }
 
+  // Metered GET returns a pre-provisioned credential, with no guaranteed expiry
+  // metadata. Reuse it only when the operator supplied its actual expiry.
   const meteredDomain = resolveMeteredDomain(env);
   const meteredApiKey = env.METERED_API_KEY?.trim();
-
-  if (meteredDomain && meteredApiKey) {
-    const cacheKey = `${meteredDomain}:${meteredApiKey}`;
+  const expiry = env.METERED_CREDENTIAL_EXPIRES_AT?.trim();
+  const validUntil = expiry ? Date.parse(expiry) - EXPIRY_MARGIN_MS : null;
+  if (meteredDomain && meteredApiKey && (validUntil === null || validUntil > now())) {
+    const key = `${meteredDomain}:${meteredApiKey}:${validUntil}`;
     const currentTime = now();
-    if (cache && cache.key === cacheKey && currentTime < cache.expiresAt) {
-      return cloneIceServers(cache.servers);
+    if (cache && cache.key === key && currentTime < cache.expiresAt) {
+      return { iceServers: cloneIceServers(cache.servers), maxAgeMs: cache.expiresAt - currentTime };
     }
-
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), timeoutMs);
-    timer.unref?.();
-
+    if (inFlight?.key !== key) {
+      inFlight = { key, request: fetchMetered(meteredDomain, meteredApiKey, fetchImpl, timeoutMs) };
+    }
+    const pending = inFlight;
     try {
-      const url = `https://${meteredDomain}/api/v1/turn/credentials?apiKey=${encodeURIComponent(meteredApiKey)}`;
-      const response = await fetchImpl(url, { signal: controller.signal });
-      if (!response.ok) {
-        throw new Error(`Metered API responded with status ${response.status}`);
+      const servers = await pending.request;
+      const resolvedAt = now();
+      if (validUntil === null || validUntil > resolvedAt) {
+        const maxAgeMs = validUntil === null ? 0 : Math.min(cacheTtlMs, validUntil - resolvedAt);
+        if (inFlight === pending && maxAgeMs > 0) {
+          cache = { key, servers, expiresAt: resolvedAt + maxAgeMs };
+        }
+        return { iceServers: cloneIceServers(servers), maxAgeMs };
       }
-
-      const payload: unknown = await response.json();
-      if (!Array.isArray(payload)) {
-        throw new Error('Metered API response is not an array');
-      }
-
-      const validEntries = payload.filter(isValidIceServer);
-      if (validEntries.length === 0) {
-        throw new Error('Metered API returned no valid ICE servers');
-      }
-
-      const merged = mergeWithDefaultStun(validEntries);
-      cache = {
-        key: cacheKey,
-        servers: merged,
-        expiresAt: now() + cacheTtlMs,
-      };
-      return cloneIceServers(merged);
-    } catch (err) {
-      const message = err instanceof Error ? err.message : String(err);
-      console.warn(
-        `Failed to fetch Metered TURN credentials from ${meteredDomain}: ${message}`,
-      );
+    } catch {
+      // Fetch errors can contain the secret-bearing request URL.
+      if (inFlight === pending) console.warn('Failed to fetch Metered TURN credentials');
     } finally {
-      clearTimeout(timer);
+      if (inFlight === pending) inFlight = null;
     }
   }
 
-  const turnUsername = env.TURN_USERNAME?.trim();
-  const turnCredential = env.TURN_CREDENTIAL?.trim();
-  if (turnUsername && turnCredential) {
-    return [
-      ...cloneIceServers(DEFAULT_STUN_SERVERS),
-      ...buildStaticTurnServers(turnUsername, turnCredential),
-    ];
-  }
-
-  return cloneIceServers(DEFAULT_STUN_SERVERS);
+  const username = env.TURN_USERNAME?.trim();
+  const credential = env.TURN_CREDENTIAL?.trim();
+  if (username && credential) stun.push(...buildStaticTurnServers(username, credential));
+  return { iceServers: stun, maxAgeMs: 0 };
 }

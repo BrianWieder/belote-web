@@ -3,12 +3,14 @@ import { motion, useReducedMotion } from 'framer-motion';
 import { useGameStore } from '../store/gameStore';
 import {
   BOT_SAVE_CHANGED_EVENT,
+  HOST_SAVE_CHANGED_EVENT,
   clearSavedBotGame,
   clearSavedGame,
   describeSavedPhase,
   formatSavedAt,
   loadSavedBotGame,
   loadSavedGame,
+  matchesSaveRevision,
   SAVED_BOT_GAME_STORAGE_KEY,
   SAVED_GAME_STORAGE_KEY,
   type SavedBotGameSnapshot,
@@ -122,7 +124,7 @@ export function Lobby({ peerActions }: LobbyProps) {
   );
   const [joinCode, setJoinCode] = useState(() => initialInviteCode ?? '');
   const [error, setError] = useState('');
-  const [loadingAction, setLoadingAction] = useState<'create' | 'resume' | 'join' | 'retry' | 'discard-solo' | null>(null);
+  const [loadingAction, setLoadingAction] = useState<'create' | 'resume' | 'join' | 'retry' | 'discard-solo' | 'discard-host' | null>(null);
   const [copyCodeStatus, setCopyCodeStatus] = useState<'idle' | 'copied' | 'failed'>('idle');
   const [copyLinkStatus, setCopyLinkStatus] = useState<'idle' | 'copied' | 'failed'>('idle');
   const [savedGame, setSavedGame] = useState<SavedGameSnapshot | null>(() => loadSavedGame());
@@ -153,6 +155,7 @@ export function Lobby({ peerActions }: LobbyProps) {
   const loading = loadingAction !== null;
 
   useEffect(() => {
+    const refreshHostSave = () => setSavedGame(loadSavedGame());
     const refreshBotSave = () => setSavedBotGame(loadSavedBotGame());
     const handleStorage = (e: StorageEvent) => {
       if (e.key === null || e.key === SAVED_GAME_STORAGE_KEY) {
@@ -163,9 +166,11 @@ export function Lobby({ peerActions }: LobbyProps) {
       }
     };
     window.addEventListener('storage', handleStorage);
+    window.addEventListener(HOST_SAVE_CHANGED_EVENT, refreshHostSave);
     window.addEventListener(BOT_SAVE_CHANGED_EVENT, refreshBotSave);
     return () => {
       window.removeEventListener('storage', handleStorage);
+      window.removeEventListener(HOST_SAVE_CHANGED_EVENT, refreshHostSave);
       window.removeEventListener(BOT_SAVE_CHANGED_EVENT, refreshBotSave);
     };
   }, []);
@@ -283,6 +288,8 @@ export function Lobby({ peerActions }: LobbyProps) {
     setLoadingAction('create');
     setError('');
     try {
+      // Capture the revision the host saw, before waiting for the guest.
+      useGameStore.getState().prepareHostSave(savedGame?.gameState ?? 'empty');
       await hostGame();
     } catch (err) {
       if (retryGenRef.current === gen) {
@@ -301,7 +308,13 @@ export function Lobby({ peerActions }: LobbyProps) {
     setLoadingAction('resume');
     setError('');
     try {
-      await resumeGame(savedGame.gameState);
+      const latest = loadSavedGame();
+      if (!latest || !matchesSaveRevision(latest.gameState, savedGame.gameState)) {
+        setSavedGame(latest);
+        setError('The saved match changed. Review the latest save before resuming.');
+        return;
+      }
+      await resumeGame(latest.gameState);
     } catch (err) {
       if (retryGenRef.current === gen) {
         setError(formatHostError(err));
@@ -313,9 +326,18 @@ export function Lobby({ peerActions }: LobbyProps) {
     }
   };
 
-  const handleDiscardSaved = () => {
-    clearSavedGame();
-    setSavedGame(null);
+  const handleDiscardSaved = async () => {
+    if (!savedGame) return;
+    setLoadingAction('discard-host');
+    setError('');
+    const result = await clearSavedGame(savedGame.gameState);
+    setSavedGame(loadSavedGame());
+    if (result === 'conflict') {
+      setError('The saved match changed. Review the latest save before discarding it.');
+    } else if (result === 'unavailable') {
+      setError('Could not discard the saved match in this browser.');
+    }
+    setLoadingAction(null);
   };
 
   const handleJoin = async () => {
@@ -833,12 +855,22 @@ export function Lobby({ peerActions }: LobbyProps) {
             />
           )}
 
-          {error && (
+          {(error || connectionError) && (
             <p
               role="alert"
               className="mt-4 text-sm text-[#f7b4b6] bg-[#5c1619]/60 border border-[#e45a5e]/35 px-3.5 py-2.5 rounded-lg"
             >
-              {error}
+              {error || connectionError}
+              <button
+                type="button"
+                className="ml-3 underline cursor-pointer"
+                onClick={() => {
+                  setError('');
+                  useGameStore.getState().setConnectionError(null);
+                }}
+              >
+                Dismiss
+              </button>
             </p>
           )}
         </section>

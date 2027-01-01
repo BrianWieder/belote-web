@@ -46,7 +46,13 @@ export default defineConfig({
     {
       command: 'npm start',
       url: `${serverUrl}/health`,
-      env: { PORT: '3101', CLIENT_URL: clientUrl },
+      env: {
+        PORT: '3101', CLIENT_URL: clientUrl,
+        TURN_URLS: testTurn ? 'turn:127.0.0.1:3479' : '',
+        TURN_SHARED_SECRET: testTurn ? 'belote-test-secret' : '',
+        TURN_TTL_SECONDS: '3600',
+        METERED_API_KEY: '', TURN_USERNAME: '', TURN_CREDENTIAL: '',
+      },
       cwd: '../server',
       reuseExistingServer,
     },
@@ -55,8 +61,8 @@ export default defineConfig({
       command: [
         'turnserver -n --listening-port=3479 --listening-ip=127.0.0.1 --relay-ip=127.0.0.1',
         '--min-port=49160 --max-port=49200 --relay-threads=1 --no-cli --no-tls --userdb=:memory:',
-        '--no-multicast-peers --allow-loopback-peers --lt-cred-mech',
-        '--realm=belote.test --user=belote-test:belote-test --log-file=stdout',
+        '--no-multicast-peers --allow-loopback-peers --use-auth-secret --pidfile=',
+        '--realm=belote.test --static-auth-secret=belote-test-secret --log-file=stdout',
       ].join(' '),
       port: 3479,
       reuseExistingServer: false,

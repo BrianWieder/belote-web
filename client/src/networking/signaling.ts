@@ -71,7 +71,7 @@ const LEAVE_RETRY_DELAY_MS = 500;
 const LEAVE_DELIVERY_DEADLINE_MS = 10_000;
 
 // Bump this when a change affects peer messages or deterministic game rules.
-export const MATCH_VERSION = 1;
+export const MATCH_VERSION = 2;
 
 export class SignalingVersionError extends Error {
   constructor() {

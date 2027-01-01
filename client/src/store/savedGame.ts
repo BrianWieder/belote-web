@@ -1,9 +1,11 @@
 import type { Card, GameState, MatchOptions, Phase, PlayerID, Rank, Suit, TargetScore } from '../game/types';
-import { DEFAULT_MATCH_OPTIONS, TARGET_SCORES } from '../game/types';
+import { cardToString, DEFAULT_MATCH_OPTIONS, TARGET_SCORES } from '../game/types';
+import { trickWinner, calculateRoundScore } from '../game/scoring';
 import type { BotDifficulty } from '../game/bot';
 
 export const SAVED_GAME_STORAGE_KEY = 'belote-web:saved-game:v1';
 export const SAVED_BOT_GAME_STORAGE_KEY = 'belote-web:saved-bot-game:v1';
+export const HOST_SAVE_CHANGED_EVENT = 'belote:host-save-changed';
 export const BOT_SAVE_CHANGED_EVENT = 'belote:bot-save-changed';
 
 export interface SavedGameSnapshot {
@@ -16,8 +18,8 @@ export interface SavedBotGameSnapshot extends SavedGameSnapshot {
   difficulty: BotDifficulty;
 }
 
-export type BotSaveRevision = Pick<GameState, 'seed' | 'sequenceNumber'>;
-export type BotSaveResult = 'saved' | 'conflict' | 'unavailable';
+export type SaveRevision = Pick<GameState, 'seed' | 'sequenceNumber'>;
+export type SaveResult = 'saved' | 'conflict' | 'unavailable';
 
 const VALID_SUITS = new Set<Suit>(['hearts', 'diamonds', 'clubs', 'spades']);
 const VALID_RANKS = new Set<Rank>(['7', '8', '9', '10', 'J', 'Q', 'K', 'A']);
@@ -83,7 +85,7 @@ function isNumberPair(value: unknown): value is [number, number] {
   return (
     Array.isArray(value) &&
     value.length === 2 &&
-    value.every((n) => typeof n === 'number' && Number.isFinite(n) && n >= 0)
+    value.every((n) => typeof n === 'number' && Number.isSafeInteger(n) && n >= 0)
   );
 }
 
@@ -201,11 +203,99 @@ export function isValidGameState(value: unknown): value is GameState {
   if (value.options !== undefined && !isValidMatchOptions(value.options)) {
     return false;
   }
-  if (typeof value.sequenceNumber !== 'number' || !Number.isInteger(value.sequenceNumber) || value.sequenceNumber < 0) {
+  if (typeof value.sequenceNumber !== 'number' || !Number.isSafeInteger(value.sequenceNumber) || value.sequenceNumber < 0) {
     return false;
   }
 
-  return true;
+  return isConsistentRound(normalizeGameState(value as unknown as GameState));
+}
+
+function isConsistentRound(state: GameState): boolean {
+  const { phase, trumpCard, trumpSuit, hands, tableau, currentTrick, tricks, roundScores, options } = state;
+  const finished = phase === 'round-over' || phase === 'game-over';
+  const nonDealer = state.dealer === 0 ? 1 : 0;
+  const players = [0, 1] as const;
+  if (state.bidPasses > 1 || (finished ? tricks.length !== 16 : tricks.length >= 16)) return false;
+
+  const totals = [0, 0];
+  for (const score of roundScores) {
+    if (Math.max(...totals) >= options.targetScore) return false;
+    if (score.trickPoints[0] + score.trickPoints[1] !== 152) return false;
+    if (score.capot && !options.capotEnabled) return false;
+    const bonus = score.beloteBonus[0] + score.beloteBonus[1];
+    if (bonus !== 0 && bonus !== 20) return false;
+    if (score.finalPoints[0] + score.finalPoints[1] !== (score.capot ? 252 : 162) + bonus) return false;
+    for (const p of players) totals[p] += score.finalPoints[p];
+  }
+  if (players.some(p => totals[p] !== state.gameScore[p])) return false;
+  if ((Math.max(...totals) >= options.targetScore) !== (phase === 'game-over')) return false;
+
+  // Each physical card occurs once. tricksWon and the final currentTrick
+  // duplicate cards in the trick history and must agree with that history.
+  const cards = [...state.deck];
+  if (trumpCard) cards.push(trumpCard);
+  for (const p of players) {
+    cards.push(...hands[p]);
+    for (const slot of tableau[p]) {
+      if (slot.faceDown && !slot.faceUp) return false;
+      if (slot.faceUp) cards.push(slot.faceUp);
+      if (slot.faceDown) cards.push(slot.faceDown);
+    }
+  }
+  for (const trick of tricks) cards.push(...trick.cards as [Card, Card]);
+  if (!finished) {
+    if (currentTrick.winner !== undefined || currentTrick.cards.every(Boolean)) return false;
+    const lead = currentTrick.cards[currentTrick.leader];
+    if (lead) cards.push(lead);
+  }
+  if (cards.length !== 32 || new Set(cards.map(cardToString)).size !== 32) return false;
+
+  const bidder = state.bidPasses === 0 ? nonDealer : state.dealer;
+  if (!finished && phase !== 'playing') {
+    const forced = phase === 'bidding-forced';
+    if (state.biddingRound !== (phase === 'bidding-round1' ? 1 : 2)) return false;
+    if (trumpSuit || state.currentPlayer !== bidder || state.taker !== (forced ? nonDealer : null)) return false;
+    if (forced ? (trumpCard || state.bidPasses) : !trumpCard) return false;
+    if (trumpCard?.rank === 'J' && (state.bidPasses || state.biddingRound === 2)) return false;
+    return tricks.length === 0 && currentTrick.leader === nonDealer && !currentTrick.cards.some(Boolean) &&
+      state.deck.length === (forced ? 19 : 21) && hands[state.dealer].length === 5 &&
+      hands[nonDealer].length === (forced ? 8 : 5) && players.every(p =>
+        !state.tricksWon[p].length && !state.beloteDeclared[p] && !state.rebeloteDeclared[p]);
+  }
+
+  if (trumpCard || !trumpSuit || state.taker !== bidder || state.deck.length) return false;
+  const won: [Card[], Card[]] = [[], []];
+  let leader: PlayerID = nonDealer;
+  for (const trick of tricks) {
+    const pair = trick.cards as [Card, Card];
+    if (trick.leader !== leader || trick.winner !== trickWinner(pair, leader, trumpSuit)) return false;
+    leader = trick.winner;
+    won[leader].push(...pair);
+  }
+  for (const p of players) {
+    if (state.rebeloteDeclared[p] && !state.beloteDeclared[p]) return false;
+    const actual = state.tricksWon[p];
+    if (actual.length !== won[p].length || won[p].some((c, i) => cardToString(c) !== cardToString(actual[i]))) return false;
+    const onTable = tableau[p].reduce((n, slot) => n + Number(!!slot.faceUp) + Number(!!slot.faceDown), 0);
+    const played = tricks.length + Number(!finished && !!currentTrick.cards[p]);
+    if (hands[p].length > 8 || hands[p].length + onTable + played !== 16) return false;
+  }
+  if (!finished) {
+    return currentTrick.leader === leader &&
+      state.currentPlayer === (currentTrick.cards[leader] ? 1 - leader : leader);
+  }
+
+  const last = tricks[15];
+  if (currentTrick.leader !== last.leader || currentTrick.winner !== last.winner ||
+      players.some(p => !currentTrick.cards[p] || cardToString(currentTrick.cards[p]) !== cardToString(last.cards[p]!))) return false;
+  const score = roundScores.at(-1);
+  if (!score || score.taker !== state.taker || score.trumpSuit !== trumpSuit) return false;
+  const expected = calculateRoundScore(won, state.taker, trumpSuit, state.beloteDeclared,
+    state.rebeloteDeclared, leader, options);
+  return !!score.capot === expected.capot && score.dedans === expected.dedans &&
+    players.every(p => score.finalPoints[p] === expected.finalPoints[p] &&
+      score.trickPoints[p] === expected.trickPoints[p] && score.beloteBonus[p] === expected.beloteBonus[p] &&
+      score.lastTrickBonus[p] === expected.lastTrickBonus[p]);
 }
 
 export function isValidResumableGameState(value: unknown): value is GameState {
@@ -231,57 +321,26 @@ function getDefaultStorage(): Storage | null {
   }
 }
 
-export function saveHostGame(gameState: GameState, storage: Storage | null = getDefaultStorage()): boolean {
-  if (!storage) return false;
-  if (gameState.phase === 'game-over') {
-    clearSavedGame(storage);
-    return false;
-  }
+function readSavedGame(storage: Storage): SavedGameSnapshot | null {
+  const raw = storage.getItem(SAVED_GAME_STORAGE_KEY);
+  if (!raw) return null;
+  let parsed: unknown;
   try {
-    const snapshot: SavedGameSnapshot = {
-      version: 1,
-      savedAt: Date.now(),
-      gameState,
-    };
-    storage.setItem(SAVED_GAME_STORAGE_KEY, JSON.stringify(snapshot));
-    return true;
+    parsed = JSON.parse(raw);
   } catch {
-    // Ignore storage quota or private browsing errors
-    return false;
+    return null;
   }
+  // A read must never delete a newer snapshot written by another tab.
+  return isSavedGameSnapshot(parsed)
+    ? { ...parsed, gameState: normalizeGameState(parsed.gameState) }
+    : null;
 }
 
 export function loadSavedGame(storage: Storage | null = getDefaultStorage()): SavedGameSnapshot | null {
-  if (!storage) return null;
   try {
-    const raw = storage.getItem(SAVED_GAME_STORAGE_KEY);
-    if (!raw) return null;
-    const parsed: unknown = JSON.parse(raw);
-    if (!isSavedGameSnapshot(parsed)) {
-      storage.removeItem(SAVED_GAME_STORAGE_KEY);
-      return null;
-    }
-    return {
-      version: 1,
-      savedAt: parsed.savedAt,
-      gameState: normalizeGameState(parsed.gameState),
-    };
+    return storage ? readSavedGame(storage) : null;
   } catch {
-    try {
-      storage.removeItem(SAVED_GAME_STORAGE_KEY);
-    } catch {
-      // Ignore cleanup errors
-    }
     return null;
-  }
-}
-
-export function clearSavedGame(storage: Storage | null = getDefaultStorage()): void {
-  if (!storage) return;
-  try {
-    storage.removeItem(SAVED_GAME_STORAGE_KEY);
-  } catch {
-    // Ignore storage errors
   }
 }
 
@@ -317,37 +376,40 @@ export function loadSavedBotGame(storage: Storage | null = getDefaultStorage()):
   }
 }
 
-export function matchesBotSaveRevision(
-  state: BotSaveRevision | undefined,
-  expected: BotSaveRevision | 'empty',
+export function matchesSaveRevision(
+  state: SaveRevision | undefined,
+  expected: SaveRevision | 'empty',
 ): boolean {
   if (expected === 'empty') return state === undefined;
   return state?.seed === expected.seed && state.sequenceNumber === expected.sequenceNumber;
 }
 
-async function changeBotSave(
-  expected: BotSaveRevision | 'empty',
-  snapshot: SavedBotGameSnapshot | null,
+async function changeSave(
+  key: typeof SAVED_GAME_STORAGE_KEY | typeof SAVED_BOT_GAME_STORAGE_KEY,
+  expected: SaveRevision | 'empty',
+  snapshot: SavedGameSnapshot | null,
   storage: Storage | null,
-): Promise<BotSaveResult> {
+): Promise<SaveResult> {
   try {
     const locks = globalThis.navigator?.locks;
     if (!storage || !locks) return 'unavailable';
 
     // localStorage's individual operations are atomic; the revision check and
     // mutation need an origin-wide lock to be atomic as a pair.
-    const result = await locks.request<BotSaveResult>(SAVED_BOT_GAME_STORAGE_KEY, () => {
-      if (!matchesBotSaveRevision(readSavedBotGame(storage)?.gameState, expected)) return 'conflict';
+    const solo = key === SAVED_BOT_GAME_STORAGE_KEY;
+    const read = solo ? readSavedBotGame : readSavedGame;
+    const result = await locks.request<SaveResult>(key, () => {
+      if (!matchesSaveRevision(read(storage)?.gameState, expected)) return 'conflict';
       if (snapshot) {
-        storage.setItem(SAVED_BOT_GAME_STORAGE_KEY, JSON.stringify(snapshot));
+        storage.setItem(key, JSON.stringify(snapshot));
       } else {
-        storage.removeItem(SAVED_BOT_GAME_STORAGE_KEY);
+        storage.removeItem(key);
       }
       return 'saved';
     });
     // The native storage event only reaches other tabs.
     if (result === 'saved' && typeof window !== 'undefined') {
-      window.dispatchEvent(new Event(BOT_SAVE_CHANGED_EVENT));
+      window.dispatchEvent(new Event(solo ? BOT_SAVE_CHANGED_EVENT : HOST_SAVE_CHANGED_EVENT));
     }
     return result;
   } catch {
@@ -355,23 +417,41 @@ async function changeBotSave(
   }
 }
 
+export function saveHostGame(
+  gameState: GameState,
+  expected: SaveRevision | 'empty',
+  storage: Storage | null = getDefaultStorage(),
+): Promise<SaveResult> {
+  const snapshot: SavedGameSnapshot | null = gameState.phase === 'game-over'
+    ? null
+    : { version: 1, savedAt: Date.now(), gameState };
+  return changeSave(SAVED_GAME_STORAGE_KEY, expected, snapshot, storage);
+}
+
+export function clearSavedGame(
+  expected: SaveRevision,
+  storage: Storage | null = getDefaultStorage(),
+): Promise<SaveResult> {
+  return changeSave(SAVED_GAME_STORAGE_KEY, expected, null, storage);
+}
+
 export function saveBotGame(
   gameState: GameState,
   difficulty: BotDifficulty,
-  expected: BotSaveRevision | 'empty',
+  expected: SaveRevision | 'empty',
   storage: Storage | null = getDefaultStorage(),
-): Promise<BotSaveResult> {
+): Promise<SaveResult> {
   const snapshot: SavedBotGameSnapshot | null = gameState.phase === 'game-over'
     ? null
     : { version: 1, savedAt: Date.now(), difficulty, gameState };
-  return changeBotSave(expected, snapshot, storage);
+  return changeSave(SAVED_BOT_GAME_STORAGE_KEY, expected, snapshot, storage);
 }
 
 export function clearSavedBotGame(
-  expected: BotSaveRevision,
+  expected: SaveRevision,
   storage: Storage | null = getDefaultStorage(),
-): Promise<BotSaveResult> {
-  return changeBotSave(expected, null, storage);
+): Promise<SaveResult> {
+  return changeSave(SAVED_BOT_GAME_STORAGE_KEY, expected, null, storage);
 }
 
 export function describeSavedPhase(gameState: GameState): string {

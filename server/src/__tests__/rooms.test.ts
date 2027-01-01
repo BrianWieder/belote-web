@@ -492,6 +492,18 @@ describe('rooms', () => {
       assert.ok(getRoom('RM02'));
     });
 
+    it('keeps playing rooms alive and honors a disconnect just before the lobby TTL', () => {
+      const room = createRoom('host', { now: () => 0 })!;
+      const guest = joinRoom(room.code, 'guest', 1)!;
+      assert.ok(markNegotiationComplete(room.code, 'guest', 0));
+      disconnectPlayerFromRooms('guest', ROOM_TTL_MS - 1);
+      assert.equal(cleanupExpiredRooms(ROOM_TTL_MS + 1), 0);
+      assert.ok(rejoinRoom(room.code, 'guest', guest.guestToken!, 'replacement', ROOM_TTL_MS + 2).ok);
+      assert.equal(cleanupExpiredRooms(ROOM_TTL_MS * 3), 0);
+      disconnectPlayerFromRooms('host', ROOM_TTL_MS * 3);
+      assert.equal(cleanupExpiredRooms(ROOM_TTL_MS * 3 + RECONNECT_GRACE_MS + 1), 1);
+    });
+
     it('cleans up TTL-expired and grace-expired rooms while keeping fresh rooms', () => {
       const start = 1_000_000;
       createRoom('host-old', { codeGenerator: () => 'OLD1', now: () => start });

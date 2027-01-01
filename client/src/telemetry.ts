@@ -2,6 +2,8 @@ import type { GameState, PlayerID } from './game/types';
 
 type SentryModule = typeof import('@sentry/react');
 
+// The seed identifies match transitions locally. Never attach it to a Sentry event.
+let activeMatch: { seed: string; id: string } | null = null;
 let sentryModule: SentryModule | null = null;
 let sentryLoadPromise: Promise<SentryModule | null> | null = null;
 
@@ -52,10 +54,20 @@ export function setGameContext(
   localPlayer: PlayerID,
   gameMode: 'p2p' | 'bot' = 'p2p',
 ): void {
-  if (!gameState) return;
   withSentry((Sentry) => {
+    if (activeMatch && activeMatch.seed !== gameState?.seed) {
+      Sentry.getIsolationScope().clearBreadcrumbs();
+      activeMatch = null;
+    }
+    if (!gameState) {
+      Sentry.setContext('game', null);
+      Sentry.setTag('playerRole', undefined);
+      Sentry.setTag('gamePhase', undefined);
+      return;
+    }
+    activeMatch ??= { seed: gameState.seed, id: crypto.getRandomValues(new Uint32Array(4)).join('-') };
     Sentry.setContext('game', {
-      seed: gameState.seed,
+      matchId: activeMatch.id,
       phase: gameState.phase,
       dealer: gameState.dealer,
       currentPlayer: gameState.currentPlayer,

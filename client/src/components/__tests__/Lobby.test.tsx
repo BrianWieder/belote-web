@@ -35,6 +35,7 @@ describe('Lobby component', () => {
   afterEach(() => {
     cleanup();
     vi.useRealTimers();
+    vi.unstubAllGlobals();
     window.localStorage.clear();
     window.history.replaceState(null, '', '/');
     useGameStore.getState().resetConnection();
@@ -97,7 +98,8 @@ describe('Lobby component', () => {
 
   it('renders saved game card, resumes saved match, and supports discarding', async () => {
     const savedState = createInitialState('lobby-saved-test', 0);
-    saveHostGame(savedState, window.localStorage);
+    vi.stubGlobal('navigator', { locks: { request: (_key: string, update: () => unknown) => update() } });
+    await saveHostGame(savedState, 'empty', window.localStorage);
     expect(window.localStorage.getItem(SAVED_GAME_STORAGE_KEY)).toBeTruthy();
 
     const peerActions = createPeerActions();
@@ -111,8 +113,29 @@ describe('Lobby component', () => {
     });
 
     fireEvent.click(screen.getByTestId('discard-saved-game'));
-    expect(screen.queryByTestId('saved-game-card')).toBeNull();
+    await waitFor(() => expect(screen.queryByTestId('saved-game-card')).toBeNull());
     expect(window.localStorage.getItem(SAVED_GAME_STORAGE_KEY)).toBeNull();
+  });
+
+  it('rejects stale resume and lets a disconnected host dismiss a connection error', async () => {
+    const first = createInitialState('first', 0);
+    const second = createInitialState('second', 1);
+    const write = (gameState: typeof first) => window.localStorage.setItem(
+      SAVED_GAME_STORAGE_KEY, JSON.stringify({ version: 1, savedAt: Date.now(), gameState }),
+    );
+    write(first);
+    useGameStore.getState().setConnectionError('This room expired.');
+    const peerActions = createPeerActions();
+    render(<Lobby peerActions={peerActions} />);
+    expect(screen.getByRole('alert').textContent).toContain('This room expired.');
+    fireEvent.click(screen.getByRole('button', { name: 'Dismiss' }));
+    expect(screen.queryByRole('alert')).toBeNull();
+    write(second);
+    fireEvent.click(screen.getByTestId('resume-game'));
+    expect(screen.getByRole('alert').textContent).toContain('saved match changed');
+    expect(peerActions.resumeGame).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByTestId('resume-game'));
+    await waitFor(() => expect(peerActions.resumeGame).toHaveBeenCalledWith(second));
   });
 
   it('starts a solo bot game with selected difficulty after canceling any pending connection', () => {

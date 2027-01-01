@@ -28,6 +28,7 @@ export interface Room {
   /** Role of a peer that actively rejoined while the other seat was absent and is waiting for peer-reconnected. */
   waitingPeerRole: PlayerRole | null;
   createdAt: number;
+  onExpire?: (room: Room) => void;
 }
 
 export interface DisconnectResult {
@@ -86,7 +87,7 @@ function generateToken(): string {
   return randomBytes(16).toString('hex');
 }
 
-function tokensMatch(expected: string | null, actual: string): boolean {
+export function tokensMatch(expected: string | null, actual: string): boolean {
   if (!expected || !actual) return false;
   const a = Buffer.from(expected, 'utf8');
   const b = Buffer.from(actual, 'utf8');
@@ -94,8 +95,8 @@ function tokensMatch(expected: string | null, actual: string): boolean {
   return timingSafeEqual(a, b);
 }
 
-function isRoomExpired(room: Room, now: number): boolean {
-  if (now - room.createdAt > ROOM_TTL_MS) return true;
+export function isRoomExpired(room: Room, now: number): boolean {
+  if (!room.hasStarted && now - room.createdAt > ROOM_TTL_MS) return true;
   if (
     room.hostSocketId === null &&
     room.hostDisconnectedAt !== null &&
@@ -113,6 +114,12 @@ function isRoomExpired(room: Room, now: number): boolean {
   return false;
 }
 
+// Use the same path for timer cleanup and a join arriving before the next sweep.
+function expireRoom(room: Room): void {
+  rooms.delete(room.code);
+  room.onExpire?.(room);
+}
+
 export function normalizeRoomCode(code: unknown): string | null {
   if (typeof code !== 'string') return null;
   const normalized = code.trim().toUpperCase();
@@ -127,6 +134,7 @@ export interface CreateRoomOptions {
   now?: () => number;
   attemptId?: string;
   matchVersion?: number;
+  onExpire?: Room['onExpire'];
 }
 
 export function createRoom(
@@ -185,6 +193,7 @@ export function createRoom(
     pendingNegotiationInitiator: null,
     waitingPeerRole: null,
     createdAt: now(),
+    onExpire: options.onExpire,
   };
 
   rooms.set(code, room);
@@ -203,7 +212,7 @@ export function joinRoom(
   const room = rooms.get(normalized);
   if (!room) return null;
   if (isRoomExpired(room, now)) {
-    rooms.delete(normalized);
+    expireRoom(room);
     return null;
   }
   if (!room.hostSocketId || room.hostSocketId === guestSocketId) {
@@ -359,7 +368,7 @@ export function rejoinRoom(
   }
 
   if (isRoomExpired(room, now)) {
-    rooms.delete(normalized);
+    expireRoom(room);
     return { ok: false, error: 'Reconnect window expired' };
   }
 
@@ -654,16 +663,16 @@ export function clearRooms(): void {
 
 export function cleanupExpiredRooms(now = Date.now()): number {
   let removed = 0;
-  for (const [code, room] of rooms) {
+  for (const room of rooms.values()) {
     if (isRoomExpired(room, now)) {
-      rooms.delete(code);
+      expireRoom(room);
       removed++;
     }
   }
   return removed;
 }
 
-// Periodically clean up expired rooms (1 hour TTL or expired 2-minute reconnect window)
+// Periodically clean up expired rooms (1 hour lobby TTL or expired 2-minute reconnect window)
 let cleanupTimer: ReturnType<typeof setInterval> | null = setInterval(() => {
   cleanupExpiredRooms();
 }, ROOM_CLEANUP_INTERVAL_MS);

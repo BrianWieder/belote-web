@@ -5,9 +5,12 @@ import type { Server, Socket } from 'socket.io';
 import { setupSignaling } from '../signaling.js';
 import {
   clearRooms,
+  cleanupExpiredRooms,
+  ROOM_TTL_MS,
   createRoom,
   getRoom,
   getRoomCount,
+  joinRoom,
   MAX_ROOMS,
   stopRoomCleanup,
 } from '../rooms.js';
@@ -101,6 +104,25 @@ describe('signaling', () => {
   after(() => {
     clearRooms();
     stopRoomCleanup();
+  });
+
+  it('retires waiting codes and notifies the lobby once on cleanup or late join', () => {
+    const host = new MockSocket('waiting');
+    const guest = new MockSocket('late');
+    io.connect(host);
+    io.connect(guest);
+    for (const sweep of [true, false]) {
+      host.trigger('create-room');
+      const [code] = host.joinedRooms;
+      getRoom(code)!.createdAt -= ROOM_TTL_MS + 1;
+      if (!sweep) guest.trigger('join-room', code);
+      cleanupExpiredRooms();
+      assert.equal(getRoom(code), null);
+      assert.equal(host.joinedRooms.size, 0);
+      assert.deepEqual(io.emitted.splice(0), [
+        { target: code, event: 'lobby-expired', payload: { roomCode: code } },
+      ]);
+    }
   });
 
   it('creates a room with reconnectToken and cleans up any previous room for the same socket', () => {
@@ -640,14 +662,14 @@ describe('HTTP endpoints and CORS configuration', () => {
   it('serves /health, /ice-servers, and comma-separated CORS origins', async () => {
     const { httpServer, io } = createSignalingServer({
       clientUrl: 'https://a.example.com, https://b.example.com',
-      getIceServersFn: async () => [
+      getIceServersFn: async () => ({ maxAgeMs: 1_000, iceServers: [
         { urls: 'stun:stun.l.google.com:19302' },
         {
           urls: 'turn:global.relay.metered.ca:443',
           username: 'u',
           credential: 'p',
         },
-      ],
+      ] }),
     });
 
     await new Promise<void>((resolve) => {
@@ -668,9 +690,24 @@ describe('HTTP endpoints and CORS configuration', () => {
       );
       assert.deepEqual(await healthRes.json(), { status: 'ok' });
 
-      const iceRes = await fetch(`${baseUrl}/ice-servers`, {
-        headers: { Origin: 'https://a.example.com' },
+      const room = createRoom('host')!;
+      const ice = (token?: string) => fetch(`${baseUrl}/ice-servers`, {
+        headers: {
+          Origin: 'https://a.example.com',
+          'X-Room-Code': room.code,
+          ...(token ? { Authorization: `Bearer ${token}` } : {}),
+        },
       });
+      const assertNoTurn = async (token?: string) => {
+        const res = await ice(token);
+        const body = await res.json() as { iceServers: Array<{ urls: string }> };
+        assert.ok(body.iceServers.every((s) => s.urls.startsWith('stun:')));
+      };
+      await assertNoTurn(room.hostToken);
+      joinRoom(room.code, 'guest');
+      await assertNoTurn();
+      await assertNoTurn('0'.repeat(32));
+      const iceRes = await ice(room.hostToken);
       assert.equal(iceRes.status, 200);
       assert.equal(iceRes.headers.get('cache-control'), 'no-store');
       assert.equal(
@@ -682,6 +719,15 @@ describe('HTTP endpoints and CORS configuration', () => {
       };
       assert.equal(iceBody.iceServers.length, 2);
       assert.equal(iceBody.iceServers[1].urls, 'turn:global.relay.metered.ca:443');
+
+      for (let i = 1; i < 12; i++) {
+        assert.equal((await ice(room.hostToken)).status, 200);
+      }
+      assert.equal((await ice(room.hostToken)).status, 429);
+      const guestRes = await ice(room.guestToken!);
+      assert.deepEqual(await guestRes.json(), iceBody);
+      clearRooms();
+      await assertNoTurn(room.guestToken!);
 
       // Disallowed origin does not get CORS header
       const blockedRes = await fetch(`${baseUrl}/ice-servers`, {
