@@ -76,6 +76,7 @@ test.describe('Two-player Belote game', () => {
 
     // Host is the dealer (player 0); guest is the non-dealer (player 1) and must take.
     await expect(guestPage.getByTestId('your-turn-to-bid')).toHaveText('You must take');
+    await expect(guestPage.getByTestId('bid-take')).toHaveAccessibleDescription('Proposed trump is the J of Diamonds.');
     await expect(guestPage.getByTestId('bid-take')).toBeVisible();
     await expect(guestPage.getByTestId('bid-pass')).toHaveCount(0);
     await expect(hostPage.getByTestId('waiting-for-opponent')).toContainText(
@@ -90,6 +91,12 @@ test.describe('Two-player Belote game', () => {
     ]);
     await hostPage.getByTestId('play-area').waitFor({ timeout: 5_000 });
     await guestPage.getByTestId('play-area').waitFor({ timeout: 5_000 });
+
+    await guestPage.locator('button[data-playable]:not(:disabled)').first().click();
+    const trickStatus = hostPage.getByRole('status').filter({ hasText: 'Your turn to play' });
+    expect(await trickStatus.ariaSnapshot({ timeout: 5_000 })).toMatch(
+      /Opponent led the \w+ of (Clubs|Diamonds|Hearts|Spades).*Your turn to play/s,
+    );
   });
 
   test('four passes: forced taker sees 8 hand cards before picking trump, tableau stays hidden', async () => {

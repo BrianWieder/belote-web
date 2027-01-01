@@ -306,7 +306,7 @@ export function RoundSummary({ reconnecting, disconnected, matchSaved, onReturnT
       <div
         ref={dialogRef}
         tabIndex={-1}
-        className="ardoise-panel rounded-2xl p-6 sm:p-7 max-w-sm w-full text-[#efe9dc] focus:outline-none"
+        className="ardoise-panel rounded-2xl p-6 sm:p-7 max-w-sm w-full max-h-full overflow-y-auto overscroll-contain wrap-anywhere text-[#efe9dc] focus:outline-none"
       >
         <h2
           id="round-summary-heading"
@@ -543,7 +543,7 @@ export function GameOver({ reconnecting, disconnected, onReturnToLobby }: Dialog
       <div
         ref={dialogRef}
         tabIndex={-1}
-        className="ardoise-panel rounded-2xl p-7 sm:p-8 max-w-sm w-full text-[#efe9dc] text-center focus:outline-none"
+        className="ardoise-panel rounded-2xl p-7 sm:p-8 max-w-sm w-full max-h-full overflow-y-auto overscroll-contain wrap-anywhere text-[#efe9dc] text-center focus:outline-none"
       >
         <h2
           id="game-over-heading"

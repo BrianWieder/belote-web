@@ -45,6 +45,7 @@ import { cardToString, type RoundScore } from '../../game/types';
 import { REACTION_COOLDOWN_MS, REACTION_DISPLAY_MS } from '../../game/reactions';
 import { captureException } from '../../telemetry';
 import { useGameStore } from '../../store/gameStore';
+import { BiddingUI } from '../BiddingUI';
 import { PlayArea } from '../PlayArea';
 import { ReactionPopoverButton, ReactionPill } from '../TableReactions';
 import { RulesModal } from '../RulesModal';
@@ -68,7 +69,7 @@ function ThrowingChild({ shouldThrow }: { shouldThrow: boolean }) {
   return <div data-testid="healthy-child">All good</div>;
 }
 
-describe('PlayArea component', () => {
+describe('Bidding and play', () => {
   beforeEach(() => {
     useGameStore.getState().resetConnection();
   });
@@ -76,6 +77,46 @@ describe('PlayArea component', () => {
   afterEach(() => {
     cleanup();
     useGameStore.getState().resetConnection();
+  });
+
+  it('identifies the proposal on bid controls and announces changes of turn', () => {
+    const state = createInitialState('play-area-dom-test', 0);
+    useGameStore.setState({ gameState: state, localPlayer: 1, connectionStatus: 'connected' });
+    render(<BiddingUI />);
+    const description = 'Proposed trump is the Q of Spades.';
+    expect(screen.getByRole('button', { name: 'Take', description })).toBeTruthy();
+    expect(screen.getByRole('button', { name: 'Pass', description })).toBeTruthy();
+    const status = screen.getByRole('status');
+    expect(status.textContent).toContain('Your turn to bid');
+
+    const passed = applyAction(state, 1, { type: 'bid-pass' });
+    act(() => useGameStore.setState({ gameState: passed }));
+    expect(status.textContent).toContain('Waiting for opponent to bid');
+    const secondBid = applyAction(passed, 0, { type: 'bid-pass' });
+    act(() => useGameStore.setState({ gameState: secondBid }));
+    expect(status.textContent).toContain('Turned-down card is the Q of Spades. Your turn to bid');
+  });
+
+  it('announces both cards in play order, then only the new lead when the next trick begins', () => {
+    const afterTrick1 = makeCompletedTrickState();
+    useGameStore.setState({
+      gameState: afterTrick1,
+      localPlayer: 0,
+      connectionStatus: 'connected',
+      playerNames: [null, 'Alice'],
+    });
+    render(<PlayArea />);
+    const status = screen.getByRole('status');
+    expect(status.textContent).toBe(
+      'Alice led the J of Hearts. You played the 10 of Hearts. Last trick won by you. Your turn to lead',
+    );
+    const next = applyAction(afterTrick1, 0, { type: 'play-card', card: '8_clubs' });
+    act(() => useGameStore.setState({ gameState: next }));
+    expect(status.textContent).toBe("You led the 8 of Clubs. Alice's turn");
+    fireEvent.click(screen.getByTestId('last-trick-toggle'));
+    const preview = screen.getByRole('region', { name: 'Trick 1 preview' });
+    expect(preview.textContent).toContain('J of Hearts');
+    expect(preview.textContent).toContain('10 of Hearts');
   });
 
   it('shows last-trick peek only once trick 2 lead is played and closes on Escape or outside click', () => {

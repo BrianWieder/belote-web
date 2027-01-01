@@ -1,5 +1,5 @@
 import type { Card as CardType, Suit } from '../game/types';
-import { SUIT_NAMES, isRedSuit } from './suits';
+import { SUIT_NAMES, describeCard, isRedSuit } from './suits';
 
 interface SuitIconProps {
   suit: Suit;
@@ -191,7 +191,7 @@ export function Card({
       data-playable={playable || undefined}
       data-selected={isSelected || undefined}
       aria-pressed={twoTapActive && playable ? isSelected : undefined}
-      aria-label={`${card.rank} of ${SUIT_NAMES[card.suit]}${isSelected ? ', selected — tap again to play' : ''}`}
+      aria-label={`${describeCard(card)}${isSelected ? ', selected — tap again to play' : ''}`}
       onClick={onClick}
       disabled={!playable}
       className={cardClasses}
