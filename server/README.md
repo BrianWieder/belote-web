@@ -18,10 +18,14 @@ npm test           # Run server unit tests
 |----------|---------|-------------|
 | `PORT` | `3001` | Server listen port |
 | `CLIENT_URL` | `http://localhost:5173` | CORS allowed origin(s); supports a comma-separated list (e.g. `https://a.com,https://b.com`) |
-| `METERED_DOMAIN` | -- | Metered TURN domain (e.g. `myapp.metered.live`) for retrieving TURN credentials via Metered's REST API |
-| `METERED_APP_NAME` | -- | Alternative to `METERED_DOMAIN` (app name such as `myapp`, automatically expanded to `myapp.metered.live`) |
-| `METERED_API_KEY` | -- | Credential-scoped Metered API key paired with `METERED_DOMAIN` or `METERED_APP_NAME` (credential expiry/rotation is configured separately in Metered) |
-| `TURN_USERNAME` | -- | Static Metered TURN username (used if `METERED_DOMAIN`/`METERED_APP_NAME` + `METERED_API_KEY` are not configured or unavailable) |
+| `TURN_URLS` | -- | Comma-separated TURN URLs for coturn REST authentication, e.g. `turn:relay.example.com:3478,turns:relay.example.com:443` |
+| `TURN_SHARED_SECRET` | -- | Shared secret for the configured relay. Keep it on the server and in coturn. |
+| `TURN_TTL_SECONDS` | `3600` | Lifetime of each coturn credential, 60 to 86400 seconds |
+| `METERED_DOMAIN` | -- | Alternative Metered domain for an existing credential, e.g. `myapp.metered.live` |
+| `METERED_APP_NAME` | -- | Alternative to `METERED_DOMAIN` (bare app name expanded to `<name>.metered.live`) |
+| `METERED_API_KEY` | -- | Credential-scoped Metered API key paired with the domain or app name |
+| `METERED_CREDENTIAL_EXPIRES_AT` | -- | Optional provider expiry in ISO 8601 UTC format. Omit to disable caching of Metered responses. |
+| `TURN_USERNAME` | -- | Legacy static Metered fallback. Leave unset to avoid long-lived credentials. |
 | `TURN_CREDENTIAL` | -- | Static Metered TURN credential paired with `TURN_USERNAME` |
 
 ## API
@@ -32,17 +36,17 @@ npm test           # Run server unit tests
 
 ### ICE / TURN Servers
 
-`GET /ice-servers` -- Returns `{ "iceServers": RTCIceServer[] }` with `Cache-Control: no-store`.
+`GET /ice-servers` returns `{ iceServers, maxAgeMs }` with `Cache-Control: no-store`. Anonymous requests receive public STUN servers only. After both seats are assigned, each client sends its room code in `X-Room-Code` and its reconnect token in `Authorization: Bearer <token>`. Forward both headers through the proxy, keep them out of logs, and use HTTPS. The server checks that both players are connected before and after the provider call. Each process limits authorized requests to 12 per seat and 120 per direct network address per minute. A shared reverse proxy counts as one address. Excess requests return HTTP 429 with `Retry-After`. Keep provider quotas in place because anyone can create a new table.
 
-- Always includes default public STUN servers (`stun:stun.l.google.com:19302`, `stun:global.stun.twilio.com:3478`, `stun:stun.relay.metered.ca:80`).
-- If `METERED_DOMAIN` (or `METERED_APP_NAME`) and a credential-scoped `METERED_API_KEY` are set, retrieves the configured TURN credential from Metered's REST API and caches the response in memory for 5 minutes (credential expiry and rotation are managed separately via Metered's credential configuration).
-- Otherwise (or if Metered is unreachable), falls back to static Metered TURN entries when `TURN_USERNAME` and `TURN_CREDENTIAL` are set, or STUN-only if neither is configured.
+1. **Preferred setup.** Set `TURN_URLS` and `TURN_SHARED_SECRET` together and configure [coturn REST authentication](https://github.com/coturn/coturn/wiki/turnserver) with `use-auth-secret` and the same `static-auth-secret`. The server issues a random, time-limited username and a signed credential. Keep clocks synchronized. Choose a TTL that covers expected relay use. Invalid shared-secret configuration falls back to public STUN.
+2. **Existing Metered installations.** Without shared-secret settings, the server can retrieve an existing credential using the scoped API key. Configure [expiry and rotation at Metered](https://www.metered.ca/docs/turnserver-guides/expiring-turn-credentials/) and update `METERED_CREDENTIAL_EXPIRES_AT` with the key when rotating it. This environment variable limits local reuse only. The provider enforces actual expiry. Concurrent requests share one lookup. Both caches stop after at most five minutes or 30 seconds before configured expiry, whichever comes first. Unknown expiry disables caching.
+3. **Fallback.** When Metered is unavailable, the server uses the separately configured static username and credential, or public STUN alone. Static credentials can be reused by anyone who receives them. Omit them for expiring-only deployments.
 
 ### Socket.io Events
 
 The host and guest must supply matching positive integer `matchVersion` values. Older clients that omit the field can play together using the implicit version `0`. Deploy the version-aware server before updating the clients.
 
-The server holds seats for up to two minutes after a signaling disconnect once the room has started. The host can start the room by reserving the opening deal through `peer-connected`. Otherwise the guest starts it by confirming receipt of the deal. Until then, a guest disconnect frees the seat and a host disconnect closes the room.
+Unused lobbies expire after one hour. The host can start a room by reserving the opening deal through `peer-connected`. Otherwise the guest starts it by confirming receipt of the deal. Until then, a guest disconnect frees the seat and a host disconnect closes the room. Started rooms stay open while both players remain connected. After a signaling disconnect the server holds seats for up to two minutes.
 
 | Event | Direction | Payload | Description |
 |-------|-----------|---------|-------------|
@@ -54,6 +58,7 @@ The server holds seats for up to two minutes after a signaling disconnect once t
 | `peer-connected` | Client -> Server | `code: string` or `{ code, negotiationId?, reserveOpening? }` | The host sends `reserveOpening: true` with the current negotiation ID after the guest confirms its seat and before sending the deal. The server replies `{ ok, openingSupported: true }`. Guest confirmation and later negotiation completions receive `{ ok }`. |
 | `leave-room` | Client -> Server | `--`, `{ createAttemptId }`, or `{ code, role, token }` | Explicitly leaves and closes the room (unscoped closes all rooms for this socket; `{ createAttemptId }` cancels a timed-out room creation; `{ code, role, token }` scopes closure to a specific room or cancels a provisional guest join). Acknowledges `{ ok }` |
 | `peer-joined` | Server -> Host | `{ socketId }` | Notifies the host that a guest has joined |
+| `lobby-expired` | Server -> Room | `{ roomCode }` | Closes an unused lobby once its invite expires |
 | `peer-join-cancelled` | Server -> Host | -- | Notifies the host that a timed-out or disconnected provisional guest join was released |
 | `peer-reconnected` | Server -> Peer | `{ role, negotiationId? }` | Notifies the waiting peer to negotiate a fresh WebRTC connection for `negotiationId` |
 | `signal` | Client -> Server | `{ roomCode, signal }` | Validates payload and relays WebRTC signaling data to the other peer in the room |

@@ -1,3 +1,4 @@
+import { createHmac } from 'node:crypto';
 import { describe, it, beforeEach } from 'node:test';
 import assert from 'node:assert/strict';
 import {
@@ -43,12 +44,61 @@ describe('iceServers', () => {
 
   describe('getIceServers', () => {
     it('returns default STUN servers when no TURN env vars are configured', async () => {
-      const servers = await getIceServers({ env: {} });
+      const { iceServers: servers } = await getIceServers({ env: {} });
       assert.deepEqual(servers, [...DEFAULT_STUN_SERVERS]);
     });
 
+    it('issues unique coturn REST credentials and limits reuse to their lifetime', async () => {
+      const env = {
+        TURN_URLS: 'turn:127.0.0.1:3479, turns:relay.example:443',
+        TURN_SHARED_SECRET: 'test-secret',
+        TURN_TTL_SECONDS: '120',
+      };
+      const options = { env, now: () => 10_000 };
+      const result = await getIceServers(options);
+      assert.equal(result.maxAgeMs, 90_000);
+      const turn = result.iceServers.at(-1)!;
+      assert.deepEqual(turn.urls, ['turn:127.0.0.1:3479', 'turns:relay.example:443']);
+      assert.match(turn.username!, /^130:[a-f0-9]{24}$/);
+      assert.equal(turn.credential,
+        createHmac('sha1', env.TURN_SHARED_SECRET).update(turn.username!).digest('base64'));
+      assert.notEqual((await getIceServers(options)).iceServers.at(-1)!.username, turn.username);
+      assert.deepEqual((await getIceServers({ env: { ...env, TURN_TTL_SECONDS: '-5' } })).iceServers,
+        DEFAULT_STUN_SERVERS);
+    });
+
+    it('coalesces simultaneous requests and respects configured Metered expiry', async () => {
+      let calls = 0;
+      let now = 5_000;
+      const options = {
+        env: {
+          METERED_APP_NAME: 'app',
+          METERED_API_KEY: 'test',
+          METERED_CREDENTIAL_EXPIRES_AT: new Date(60_000).toISOString(),
+        },
+        now: () => now,
+        fetchImpl: async () => {
+          calls++;
+          return Response.json([{ urls: 'turn:relay:3478', username: 'u', credential: 'p' }]);
+        },
+      };
+      const [a, b] = await Promise.all([getIceServers(options), getIceServers(options)]);
+      assert.equal(calls, 1);
+      assert.notEqual(a.iceServers, b.iceServers);
+      assert.equal(a.maxAgeMs, 25_000);
+      now = 25_000;
+      assert.equal((await getIceServers(options)).maxAgeMs, 5_000);
+      now = 30_000;
+      assert.deepEqual((await getIceServers(options)).iceServers, DEFAULT_STUN_SERVERS);
+      assert.equal(calls, 1);
+      options.env.METERED_CREDENTIAL_EXPIRES_AT = '';
+      assert.equal((await getIceServers(options)).maxAgeMs, 0);
+      await getIceServers(options);
+      assert.equal(calls, 3);
+    });
+
     it('returns STUN + static TURN servers when TURN_USERNAME and TURN_CREDENTIAL are set', async () => {
-      const servers = await getIceServers({
+      const { iceServers: servers } = await getIceServers({
         env: {
           TURN_USERNAME: 'user-1',
           TURN_CREDENTIAL: 'pass-1',
@@ -65,7 +115,7 @@ describe('iceServers', () => {
       assert.equal(servers[6].urls, 'turns:global.relay.metered.ca:443?transport=tcp');
     });
 
-    it('fetches ephemeral credentials from Metered API, merges STUN without duplicates, and caches within TTL', async () => {
+    it('fetches provider credentials from Metered API, merges STUN without duplicates, and caches within TTL', async () => {
       let fetchCalls = 0;
       let requestedUrl = '';
       let currentTime = 10_000;
@@ -88,10 +138,11 @@ describe('iceServers', () => {
 
       const env = {
         METERED_APP_NAME: 'belote-app',
+        METERED_CREDENTIAL_EXPIRES_AT: new Date(200_000).toISOString(),
         METERED_API_KEY: 'secret-key',
       };
 
-      const first = await getIceServers({
+      const { iceServers: first } = await getIceServers({
         env,
         fetchImpl: mockFetch,
         now: () => currentTime,
@@ -112,7 +163,7 @@ describe('iceServers', () => {
 
       // Cached hit within TTL
       currentTime += 30_000;
-      const second = await getIceServers({
+      const { iceServers: second } = await getIceServers({
         env,
         fetchImpl: mockFetch,
         now: () => currentTime,
@@ -136,7 +187,7 @@ describe('iceServers', () => {
       const failingFetch: typeof fetch = async () =>
         new Response('Server Error', { status: 500 });
 
-      const servers = await getIceServers({
+      const { iceServers: servers } = await getIceServers({
         env: {
           METERED_DOMAIN: 'belote.metered.live',
           METERED_API_KEY: 'secret-key',
@@ -160,7 +211,7 @@ describe('iceServers', () => {
           });
         });
 
-      const servers = await getIceServers({
+      const { iceServers: servers } = await getIceServers({
         env: {
           METERED_DOMAIN: 'belote.metered.live',
           METERED_API_KEY: 'secret-key',

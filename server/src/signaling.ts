@@ -101,7 +101,15 @@ export function setupSignaling(io: Server): void {
           io.in(oldCode).socketsLeave(oldCode);
         }
 
-        const room = createRoom(socket.id, { attemptId, matchVersion });
+        const room = createRoom(socket.id, {
+          attemptId,
+          matchVersion,
+          onExpire: ({ code, hasStarted }) => {
+            // A signaling timeout must never interrupt a live data channel.
+            if (!hasStarted) io.to(code).emit('lobby-expired', { roomCode: code });
+            io.in(code).socketsLeave(code);
+          },
+        });
         if (!room) {
           respond({ error: 'Unable to create room. Server is at capacity.' });
           return;
