@@ -1,13 +1,45 @@
-import { useCallback, useRef, useState, useSyncExternalStore } from 'react';
+import { lazy, Suspense, useCallback, useRef, useState, useSyncExternalStore } from 'react';
 import { useGame } from '../hooks/useGame';
 import { useFocusTrap } from '../hooks/useFocusTrap';
 import { useGameStore } from '../store/gameStore';
 import { isMuted, subscribeMuted, toggleMuted } from '../audio/sounds';
 import { SuitIcon } from './Card';
-import { RulesModal } from './RulesModal';
-import { ScoreLedgerModal } from './ScoreLedgerModal';
+import { ErrorBoundary } from './ErrorBoundary';
 import { SUIT_NAMES, isRedSuit } from './suits';
 import { DEFAULT_MATCH_OPTIONS, type PlayerID } from '../game/types';
+
+const RulesModal = lazy(() => import('./RulesModal').then(({ RulesModal }) => ({ default: RulesModal })));
+const ScoreLedgerModal = lazy(() => import('./ScoreLedgerModal').then(({ ScoreLedgerModal }) => ({ default: ScoreLedgerModal })));
+
+// Loading or failing to fetch an optional dialog must leave a way back to the match.
+function DialogNotice({ onClose, failed = false }: { onClose: () => void; failed?: boolean }) {
+  const panelRef = useRef<HTMLDivElement>(null);
+  useFocusTrap(panelRef, true);
+
+  return (
+    <div
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby="dialog-notice"
+      onKeyDown={(event) => {
+        if (event.key === 'Escape') {
+          event.preventDefault();
+          onClose();
+        }
+      }}
+      className="fixed inset-0 bg-[#06110c]/75 flex items-center justify-center z-50 p-4"
+    >
+      <div ref={panelRef} className="ardoise-panel rounded-2xl p-6 max-h-full overflow-y-auto text-center">
+        <p id="dialog-notice" role={failed ? 'alert' : 'status'}>
+          {failed ? 'This panel couldn’t be opened. You can keep playing.' : 'Loading…'}
+        </p>
+        <button type="button" onClick={onClose} className="btn-slate mt-4 py-2 px-5 rounded-xl cursor-pointer">
+          Back to table
+        </button>
+      </div>
+    </div>
+  );
+}
 
 interface ScoreboardProps {
   onLeave?: () => void;
@@ -25,6 +57,11 @@ export function Scoreboard({ onLeave }: ScoreboardProps = {}) {
   const handleCloseModal = useCallback(() => setActiveModal(null), []);
 
   if (!gameState) return null;
+
+  // A peer or bot may finish a round while the player is reading a dialog.
+  if (activeModal && (gameState.phase === 'round-over' || gameState.phase === 'game-over')) {
+    setActiveModal(null);
+  }
 
   const isBot = gameMode === 'bot';
   const opponent: PlayerID = localPlayer === 0 ? 1 : 0;
@@ -227,16 +264,25 @@ export function Scoreboard({ onLeave }: ScoreboardProps = {}) {
         </div>
       </header>
 
-      <RulesModal open={activeModal === 'rules'} onClose={handleCloseModal} options={options} />
-      <ScoreLedgerModal
-        open={activeModal === 'ledger'}
-        onClose={handleCloseModal}
-        roundScores={gameState.roundScores}
-        localPlayer={localPlayer}
-        targetScore={targetScore}
-        myLabel={myName}
-        oppLabel={oppLedgerLabel}
-      />
+      {activeModal && (
+        <ErrorBoundary fallback={<DialogNotice failed onClose={handleCloseModal} />}>
+          <Suspense fallback={<DialogNotice onClose={handleCloseModal} />}>
+            {activeModal === 'rules' ? (
+              <RulesModal open onClose={handleCloseModal} options={options} />
+            ) : (
+              <ScoreLedgerModal
+                open
+                onClose={handleCloseModal}
+                roundScores={gameState.roundScores}
+                localPlayer={localPlayer}
+                targetScore={targetScore}
+                myLabel={myName}
+                oppLabel={oppLedgerLabel}
+              />
+            )}
+          </Suspense>
+        </ErrorBoundary>
+      )}
     </>
   );
 }

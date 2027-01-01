@@ -1,5 +1,4 @@
 import { useEffect, useRef, useState, type RefObject } from 'react';
-import { motion, useReducedMotion } from 'framer-motion';
 import { useGameStore } from '../store/gameStore';
 import {
   BOT_SAVE_CHANGED_EVENT,
@@ -128,7 +127,6 @@ export function Lobby({ peerActions }: LobbyProps) {
   const [savedGame, setSavedGame] = useState<SavedGameSnapshot | null>(() => loadSavedGame());
   const [savedBotGame, setSavedBotGame] = useState(() => loadSavedBotGame());
   const [rulesOpen, setRulesOpen] = useState(false);
-  const prefersReducedMotion = useReducedMotion();
 
   const copyCodeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const copyLinkTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -543,28 +541,16 @@ export function Lobby({ peerActions }: LobbyProps) {
           className="flex items-end justify-center mb-6 pt-2 select-none"
         >
           {FAN_CARDS.map((item, idx) => (
-            <motion.div
+            <div
               key={`${item.card.rank}-${item.card.suit}`}
-              initial={
-                prefersReducedMotion
-                  ? false
-                  : { opacity: 0, y: 18, rotate: 0 }
-              }
-              animate={{
-                opacity: 1,
-                y: item.y,
-                rotate: item.rotate,
-                x: item.x,
+              style={{
+                transform: `translate(${item.x}px, ${item.y}px) rotate(${item.rotate}deg)`,
+                animationDelay: `${idx * 55}ms`,
               }}
-              transition={{
-                duration: 0.42,
-                delay: idx * 0.055,
-                ease: [0.22, 1, 0.36, 1],
-              }}
-              className="-mx-1.5 sm:-mx-2 origin-bottom"
+              className="-mx-1.5 sm:-mx-2 origin-bottom motion-safe:animate-[fan-out_420ms_cubic-bezier(0.22,1,0.36,1)_backwards]"
             >
               <Card card={item.card} decorative />
-            </motion.div>
+            </div>
           ))}
         </div>
 

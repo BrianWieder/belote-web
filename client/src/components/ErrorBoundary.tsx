@@ -3,6 +3,7 @@ import { captureException } from '../telemetry';
 
 interface ErrorBoundaryProps {
   children: ReactNode;
+  fallback?: ReactNode;
 }
 
 interface ErrorBoundaryState {
@@ -27,6 +28,7 @@ export class ErrorBoundary extends Component<ErrorBoundaryProps, ErrorBoundarySt
   render(): ReactNode {
     const { error } = this.state;
     if (error) {
+      if (this.props.fallback !== undefined) return this.props.fallback;
       return (
         <div className="flex flex-col items-center justify-center min-h-screen bg-green-900 text-white p-4">
           <div className="bg-red-900/50 rounded-xl p-8 shadow-xl text-center max-w-md">
