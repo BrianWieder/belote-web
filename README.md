@@ -28,8 +28,9 @@ belote/
 ## Quick Start
 
 ```bash
-# Install dependencies
-npm install
+# Install Node.js 24 with nvm, then install the locked dependencies
+nvm install
+npm ci
 
 # Start the signaling server (port 3001)
 cd server && npm run dev &
