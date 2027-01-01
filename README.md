@@ -28,8 +28,9 @@ belote/
 ## Quick Start
 
 ```bash
-# Install dependencies
-npm install
+# Install Node.js 24 with nvm, then install the locked dependencies
+nvm install
+npm ci
 
 # Start the signaling server (port 3001)
 cd server && npm run dev &
@@ -91,6 +92,18 @@ Belote Maniee is a two-player French trick-taking card game using a 32-card deck
 | `SENTRY_PROJECT` | -- | Optional Sentry project slug paired with `SENTRY_AUTH_TOKEN` |
 
 > Legacy `VITE_TURN_USERNAME` and `VITE_TURN_CREDENTIAL` client env vars remain supported as a backwards-compatible fallback if the server only returns STUN servers, but TURN credentials should be configured on the server instead.
+
+## Production
+
+Use Node.js 24 and run these commands from the repository root. Build both workspaces before pruning the development tools. Serve `client/dist` as static files and run the compiled signaling server with its [environment settings](server/README.md#environment-variables).
+
+```bash
+npm ci
+npm run build --workspace=client
+npm run build --workspace=server
+npm prune --omit=dev --ignore-scripts
+npm start --workspace=server
+```
 
 ## Testing
 

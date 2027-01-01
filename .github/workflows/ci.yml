@@ -87,3 +87,15 @@ jobs:
 
       - name: Run server tests
         run: npm test --workspace=server
+
+      - name: Audit server runtime dependencies
+        run: npm audit --workspace=server --omit=dev
+
+      - name: Smoke test the compiled server without development dependencies
+        run: |
+          npm run build --workspace=server
+          npm prune --omit=dev --ignore-scripts
+          PORT=3101 setsid npm start --workspace=server &
+          server_pid=$!
+          trap 'kill -- -"$server_pid" 2>/dev/null || true' EXIT
+          curl --fail --retry 8 --retry-connrefused --retry-delay 1 http://localhost:3101/health
