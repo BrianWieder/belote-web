@@ -13,7 +13,6 @@ import {
 } from '../networking/signaling';
 import {
   createPeer,
-  getIceServers,
   isSignalPayload,
   setMessageHandler,
   setStatusHandler,
@@ -24,14 +23,18 @@ import {
   restartIce,
 } from '../networking/peer';
 import { useGameStore } from '../store/gameStore';
-import { isValidResumableGameState } from '../store/savedGame';
+import { isValidResumableGameState, loadSavedGame, matchesSaveRevision } from '../store/savedGame';
 import type { PeerMessage, SignalPayload } from '../networking/peer';
 import type { GameState } from '../game/types';
+import { setGameContext } from '../telemetry';
+import { confirmGuestOpening } from './openingConfirmation';
+import {
+  mergeRetry, newestNegotiation, resolveRejoin, RECONNECT_TIMEOUT_MS, SIGNALING_RETRY_DELAY_MS,
+  type PendingRetry, type Negotiation,
+} from './peerRecovery';
 
-const RECONNECT_TIMEOUT_MS = 18_000;
 const ICE_RESTART_FALLBACK_MS = 4_500;
 const SIGNALING_RECONNECT_TIMEOUT_MS = 8_000;
-const SIGNALING_RETRY_DELAY_MS = 1_000;
 const PASSIVE_RESTORE_RETRY_DELAY_MS = 2_000;
 const MAX_PASSIVE_RESTORE_ATTEMPTS = 10;
 const MAX_QUEUED_GUEST_MESSAGES = 64;
@@ -51,7 +54,6 @@ export function usePeer() {
   const initGame = useGameStore((s) => s.initGame);
   const receiveResumeGame = useGameStore((s) => s.receiveResumeGame);
   const receiveAction = useGameStore((s) => s.receiveAction);
-  const receiveNextRound = useGameStore((s) => s.receiveNextRound);
   const receiveRoundReady = useGameStore((s) => s.receiveRoundReady);
   const receiveRematchReady = useGameStore((s) => s.receiveRematchReady);
   const receiveRematchStart = useGameStore((s) => s.receiveRematchStart);
@@ -64,10 +66,8 @@ export function usePeer() {
   const iceFallbackTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const signalingRetryTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const passiveRestoreRetryTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const guestReconcileTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const openingRequestTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const retryGuestOpeningRef = useRef<((roomCode: string) => boolean) | null>(null);
-  const guestReconcileCancelRef = useRef<(() => void) | null>(null);
   const passiveRestoreAttemptsRef = useRef(0);
   const reconnectingRef = useRef(false);
   const reconnectAttemptIdRef = useRef(0);
@@ -75,17 +75,8 @@ export function usePeer() {
   const activeRejoinInFlightRef = useRef(false);
   const activeRejoinCallIdRef = useRef(0);
   const pendingRejoinRequestsRef = useRef(0);
-  const pendingScheduledRetryRef = useRef<{
-    isRetry: boolean;
-    failedNegotiationId?: number;
-    armedNegotiationId: number;
-  } | null>(null);
-  const deferredSignalingRetryRef = useRef<{
-    attemptId: number;
-    isRetry: boolean;
-    failedNegotiationId?: number;
-    armedNegotiationId: number;
-  } | null>(null);
+  const pendingScheduledRetryRef = useRef<PendingRetry | null>(null);
+  const deferredSignalingRetryRef = useRef<(PendingRetry & { attemptId: number }) | null>(null);
   // Incremented only when the session itself ends (new room, join, cancel, unmount),
   // NOT when a reconnect attempt clears upon channel recovery.
   const sessionIdRef = useRef(0);
@@ -105,10 +96,8 @@ export function usePeer() {
   const queuedGuestMessagesRef = useRef<PeerMessage[]>([]);
   const queuedGuestBytesRef = useRef(0);
   const queuedGuestOverflowedRef = useRef(false);
-  const pendingPeerReconnectedRef = useRef<{
-    negotiationId: number | null;
-    initiator: boolean;
-  } | null>(null);
+  const pendingPeerReconnectedRef = useRef<Negotiation | null>(null);
+  const confirmationRef = useRef<AbortController | null>(null);
   const pendingFutureSignalsRef = useRef<
     Array<{ signal: SignalPayload; bytes: number; roomCode: string | null }>
   >([]);
@@ -176,6 +165,16 @@ export function usePeer() {
     [],
   );
 
+  const openPeer = useCallback((initiator: boolean, roomCode: string) => {
+    const negotiationId = activeNegotiationIdRef.current;
+    const initialSignals = consumePendingFutureSignals(negotiationId, roomCode);
+    void createPeer(initiator, roomCode, {
+      negotiationId,
+      reconnectToken: useGameStore.getState().reconnectToken,
+      ...(initialSignals.length > 0 ? { initialSignals } : {}),
+    });
+  }, [consumePendingFutureSignals]);
+
   const clearOpeningRequest = useCallback(() => {
     if (openingRequestTimerRef.current !== null) {
       clearTimeout(openingRequestTimerRef.current);
@@ -194,13 +193,8 @@ export function usePeer() {
     pendingPeerReconnectedRef.current = null;
     pendingFutureSignalsRef.current = [];
     pendingFutureSignalBytesRef.current = 0;
-    if (guestReconcileTimerRef.current !== null) {
-      clearTimeout(guestReconcileTimerRef.current);
-      guestReconcileTimerRef.current = null;
-    }
-    const cancelWait = guestReconcileCancelRef.current;
-    guestReconcileCancelRef.current = null;
-    cancelWait?.();
+    confirmationRef.current?.abort();
+    confirmationRef.current = null;
   }, [clearOpeningRequest]);
 
   const clearReconnectState = useCallback(() => {
@@ -230,7 +224,33 @@ export function usePeer() {
     deferredSignalingRetryRef.current = null;
   }, []);
 
+  const cancelConnection = useCallback(() => {
+    const { roomCode, reconnectToken, isHost } = useGameStore.getState();
+    sessionIdRef.current += 1;
+    startedNegotiationIdRef.current = null;
+    activeNegotiationIdRef.current = 0;
+    completedNegotiationIdRef.current = null;
+    provisionalInitialResumeRef.current = null;
+    pendingRejoinRequestsRef.current = 0;
+    unconfirmedGuestStartRef.current = null;
+    clearGuestConfirmationState();
+    clearReconnectState();
+    const credentials =
+      roomCode && reconnectToken
+        ? { code: roomCode, role: (isHost ? 'host' : 'guest') as 'host' | 'guest', token: reconnectToken }
+        : undefined;
+    leaveSignalingRoom(credentials, { disconnectAfter: true });
+    destroyPeer();
+    useGameStore.getState().resetConnection();
+  }, [clearGuestConfirmationState, clearReconnectState]);
+
   useEffect(() => {
+    const negotiationProgress = () => ({
+      active: activeNegotiationIdRef.current,
+      started: startedNegotiationIdRef.current,
+      completed: completedNegotiationIdRef.current,
+    });
+
     let pendingHostOpening: { sessionId: number } | null = null;
     let unstartedGuestAttempt: number | null = null;
 
@@ -281,6 +301,16 @@ export function usePeer() {
       return attemptId;
     };
 
+    const startReplacement = (roomCode: string, target: Negotiation) => {
+      if (reconnectingRef.current && performance.now() >= reconnectDeadlineRef.current) return;
+      if (target.negotiationId !== null) {
+        startedNegotiationIdRef.current = target.negotiationId;
+        activeNegotiationIdRef.current = target.negotiationId;
+      }
+      ensureReconnectDeadline();
+      openPeer(target.initiator, roomCode);
+    };
+
     const scheduleSignalingRetry = (
       attemptId: number,
       isRetry: boolean,
@@ -298,32 +328,15 @@ export function usePeer() {
       // Never discard a previously armed retry flag or failedNegotiationId for the same
       // negotiation when replacing a retry timer.
       const armedNegotiationId = activeNegotiationIdRef.current;
-      const sameScheduled =
-        pendingScheduledRetryRef.current?.armedNegotiationId === armedNegotiationId
-          ? pendingScheduledRetryRef.current
-          : null;
-      const sameDeferred =
-        deferredSignalingRetryRef.current?.armedNegotiationId === armedNegotiationId
-          ? deferredSignalingRetryRef.current
-          : null;
-      const effectiveIsRetry =
-        isRetry || (sameScheduled?.isRetry ?? false) || (sameDeferred?.isRetry ?? false);
-      const effectiveFailedId =
-        failedNegotiationId ??
-        sameScheduled?.failedNegotiationId ??
-        sameDeferred?.failedNegotiationId;
-      pendingScheduledRetryRef.current = {
-        isRetry: effectiveIsRetry,
-        failedNegotiationId: effectiveFailedId,
-        armedNegotiationId,
-      };
+      const pending = mergeRetry(
+        { armedNegotiationId, isRetry, failedNegotiationId },
+        pendingScheduledRetryRef.current, deferredSignalingRetryRef.current,
+      );
+      pendingScheduledRetryRef.current = pending;
       const delay = Math.min(SIGNALING_RETRY_DELAY_MS, Math.max(100, remainingMs - 200));
       signalingRetryTimerRef.current = setTimeout(() => {
         signalingRetryTimerRef.current = null;
-        const scheduled = pendingScheduledRetryRef.current;
         pendingScheduledRetryRef.current = null;
-        const retryToSend = effectiveIsRetry || (scheduled?.isRetry ?? false);
-        const failedIdToSend = effectiveFailedId ?? scheduled?.failedNegotiationId;
         if (
           reconnectAttemptIdRef.current !== attemptId ||
           activeNegotiationIdRef.current !== armedNegotiationId ||
@@ -334,15 +347,12 @@ export function usePeer() {
         if (activeRejoinInFlightRef.current) {
           // Defer rather than duplicate or drop while a rejoin for this attempt/negotiation is in flight.
           deferredSignalingRetryRef.current = {
+            ...mergeRetry(pending, deferredSignalingRetryRef.current),
             attemptId,
-            isRetry: retryToSend,
-            failedNegotiationId:
-              failedIdToSend ?? deferredSignalingRetryRef.current?.failedNegotiationId,
-            armedNegotiationId,
           };
           return;
         }
-        void escalateToSignalingRejoin(attemptId, retryToSend, failedIdToSend);
+        void escalateToSignalingRejoin(attemptId, pending.isRetry, pending.failedNegotiationId);
       }, delay);
     };
 
@@ -440,60 +450,15 @@ export function usePeer() {
           }
 
           if (unstartedGuestAttempt === attemptId) unstartedGuestAttempt = null;
-          if (result.peerPresent) {
-            const negotiationId = result.negotiationId ?? null;
-            // Always ignore acknowledgements for negotiations older than our active one.
-            if (negotiationId !== null && negotiationId < activeNegotiationIdRef.current) {
-              return;
-            }
-            // Ignore late acknowledgements for an already-completed negotiation when connected.
-            // If that completed negotiation's channel has since closed during active recovery,
-            // schedule a retry with failedNegotiationId so the server mints a fresh negotiation.
-            if (
-              negotiationId !== null &&
-              completedNegotiationIdRef.current !== null &&
-              negotiationId <= completedNegotiationIdRef.current
-            ) {
-              if (
-                reconnectAttemptIdRef.current === attemptId &&
-                !isPeerConnected() &&
-                negotiationId === completedNegotiationIdRef.current
-              ) {
-                scheduleSignalingRetry(attemptId, true, negotiationId);
-              }
-              return;
-            }
-            const alreadyStartedThisNegotiation =
-              negotiationId !== null &&
-              startedNegotiationIdRef.current === negotiationId;
-
-            // Start our side whenever this is a new negotiation (!alreadyNegotiating)
-            // OR a retry recovering a missed ack for a negotiation we never started locally.
-            if (
-              !alreadyStartedThisNegotiation &&
-              (!result.alreadyNegotiating || negotiationId !== null)
-            ) {
-              // The reconnect deadline is terminal; do not start a replacement after it.
-              if (reconnectingRef.current && performance.now() >= reconnectDeadlineRef.current) return;
-              if (negotiationId !== null) {
-                startedNegotiationIdRef.current = negotiationId;
-                activeNegotiationIdRef.current = negotiationId;
-              }
-              const initiator = result.role ? result.role === 'host' : isHost;
-              const initialSignals = consumePendingFutureSignals(
-                activeNegotiationIdRef.current,
-                roomCode,
-              );
-              ensureReconnectDeadline();
-              void createPeer(initiator, roomCode, {
-                negotiationId: activeNegotiationIdRef.current,
-                ...(initialSignals.length > 0 ? { initialSignals } : {}),
-              });
-              return;
-            }
+          const decision = resolveRejoin(
+            result, negotiationProgress(), isHost,
+            reconnectAttemptIdRef.current === attemptId && !isPeerConnected(),
+          );
+          if (decision.type === 'retry') {
+            scheduleSignalingRetry(attemptId, true, decision.failedNegotiationId);
+          } else if (decision.type === 'start') {
+            startReplacement(roomCode, decision.target);
           }
-
-          if (reconnectAttemptIdRef.current !== attemptId || isPeerConnected()) return;
         } catch {
           if (activeNegotiationIdRef.current !== startingNegotiationId) return;
           // Transient signaling disconnect or request timeout — mark subsequent
@@ -605,9 +570,6 @@ export function usePeer() {
         case 'game-action':
           receiveAction(msg.action, msg.seq);
           break;
-        case 'new-round':
-          receiveNextRound(msg.seq);
-          break;
         case 'round-ready':
           receiveRoundReady(msg.round);
           break;
@@ -652,37 +614,8 @@ export function usePeer() {
             initiator: rejoinResult.role ? rejoinResult.role === 'host' : false,
           }
         : null;
-      let targetNegotiation: { negotiationId: number | null; initiator: boolean } | null = null;
-      if (ackTarget && retainedReconnect) {
-        if (
-          retainedReconnect.negotiationId !== null &&
-          (ackTarget.negotiationId === null ||
-            retainedReconnect.negotiationId > ackTarget.negotiationId)
-        ) {
-          targetNegotiation = retainedReconnect;
-        } else {
-          targetNegotiation = ackTarget;
-        }
-      } else if (ackTarget) {
-        targetNegotiation = ackTarget;
-      } else if (retainedReconnect) {
-        targetNegotiation = retainedReconnect;
-      }
-
-      if (targetNegotiation) {
-        if (targetNegotiation.negotiationId !== null) {
-          startedNegotiationIdRef.current = targetNegotiation.negotiationId;
-          activeNegotiationIdRef.current = targetNegotiation.negotiationId;
-        }
-        const initialSignals = consumePendingFutureSignals(
-          activeNegotiationIdRef.current,
-          saved.roomCode,
-        );
-        void createPeer(targetNegotiation.initiator, saved.roomCode, {
-          negotiationId: activeNegotiationIdRef.current,
-          ...(initialSignals.length > 0 ? { initialSignals } : {}),
-        });
-      }
+      const target = newestNegotiation(ackTarget, retainedReconnect);
+      if (target) startReplacement(saved.roomCode, target);
     };
 
     const handleGuestInitialState = (applyInitialState: () => void) => {
@@ -690,7 +623,6 @@ export function usePeer() {
       if (isHost || gameState || pendingInitialGuestConfirmRef.current) return;
       clearOpeningRequest();
       const sessionId = sessionIdRef.current;
-      const negId = activeNegotiationIdRef.current;
       unconfirmedGuestStartRef.current = null;
       pendingInitialGuestConfirmRef.current = true;
       queuedGuestMessagesRef.current = [];
@@ -711,7 +643,7 @@ export function usePeer() {
       };
 
       const finalizeConfirmed = (
-        rejoinPromotion?: { negotiationId: number; initiator: boolean },
+        rejoinPromotion?: Negotiation,
       ) => {
         // Never mutate guest confirmation state if a newer session owns it.
         if (!isCurrentConfirmation()) return;
@@ -737,37 +669,10 @@ export function usePeer() {
 
         // Start the matching peer if either the passive probe promoted a new negotiation
         // OR a peer-reconnected notification arrived while guest confirmation was pending.
-        let targetNegotiation: { negotiationId: number | null; initiator: boolean } | null = null;
-        if (rejoinPromotion && retainedReconnect) {
-          if (
-            retainedReconnect.negotiationId !== null &&
-            retainedReconnect.negotiationId > rejoinPromotion.negotiationId
-          ) {
-            targetNegotiation = retainedReconnect;
-          } else {
-            targetNegotiation = rejoinPromotion;
-          }
-        } else if (rejoinPromotion) {
-          targetNegotiation = rejoinPromotion;
-        } else if (retainedReconnect) {
-          targetNegotiation = retainedReconnect;
-        }
-
-        if (targetNegotiation) {
-          if (targetNegotiation.negotiationId !== null) {
-            startedNegotiationIdRef.current = targetNegotiation.negotiationId;
-            activeNegotiationIdRef.current = targetNegotiation.negotiationId;
-          }
-          const matchingSignals = consumePendingFutureSignals(
-            activeNegotiationIdRef.current,
-            roomCode,
-          );
+        const target = newestNegotiation(rejoinPromotion ?? null, retainedReconnect);
+        if (target && roomCode) {
           setConnectionError(null);
-          ensureReconnectDeadline();
-          void createPeer(targetNegotiation.initiator, roomCode!, {
-            negotiationId: activeNegotiationIdRef.current,
-            ...(matchingSignals.length > 0 ? { initialSignals: matchingSignals } : {}),
-          });
+          startReplacement(roomCode, target);
           return;
         }
 
@@ -848,123 +753,23 @@ export function usePeer() {
         setConnectionStatus('connecting');
       };
 
-      const handleReconcileDeadlineExpired = () => {
-        // If a peer-reconnected notification for this pending join already proved the
-        // server committed the match, preserve the opening state and report expired
-        // recovery ('disconnected'). Otherwise, park the unconfirmed start for an
-        // explicit token-based retry rather than treating expiry as a server rejection.
-        if (pendingPeerReconnectedRef.current !== null) {
-          expireConfirmed();
-        } else {
-          parkUnconfirmedStart();
-        }
-      };
-
-      // Require server confirmation before entering the match. If the ACK is lost
-      // or the signaling socket was replaced, reconcile with the reserved seat.
-      void (async () => {
-        const outcome = await confirmPeerConnected(roomCode ?? '', negId);
-        if (!isCurrentConfirmation()) return;
-
-        if (outcome === 'confirmed') {
-          finalizeConfirmed();
-          return;
-        }
-        if (!roomCode || !reconnectToken) {
-          abortUnstarted();
-          return;
-        }
-
-        const deadline = performance.now() + RECONNECT_TIMEOUT_MS;
-        while (isCurrentConfirmation()) {
-          const remaining = deadline - performance.now();
-          if (remaining <= 0) {
-            handleReconcileDeadlineExpired();
-            return;
+      const confirmation = new AbortController();
+      confirmationRef.current = confirmation;
+      void confirmGuestOpening(roomCode, reconnectToken, negotiationProgress, confirmation.signal)
+        .then((outcome) => {
+          if (!isCurrentConfirmation() || confirmationRef.current !== confirmation) return;
+          confirmationRef.current = null;
+          switch (outcome.type) {
+            case 'confirmed': finalizeConfirmed(outcome.promotion); break;
+            case 'expired': expireConfirmed(); break;
+            case 'rejected': abortUnstarted(); break;
+            case 'unknown':
+              // A reconnect notification proves that the server committed the deal.
+              if (pendingPeerReconnectedRef.current) expireConfirmed();
+              else parkUnconfirmedStart();
+              break;
           }
-          try {
-            if (!isSignalingConnected()) {
-              await connectSignaling(Math.min(4_000, remaining));
-            }
-            if (!isCurrentConfirmation()) return;
-
-            const remainingForRejoin = deadline - performance.now();
-            if (remainingForRejoin <= 0) {
-              handleReconcileDeadlineExpired();
-              return;
-            }
-            const reconcile = await rejoinSignalingRoom(
-              roomCode,
-              'guest',
-              reconnectToken,
-              Math.min(4_000, remainingForRejoin),
-              { passive: isPeerConnected() },
-            );
-            if (!isCurrentConfirmation()) return;
-
-            if (!reconcile.success) {
-              // Explicit negative response from server: room was never started or expired.
-              abortUnstarted();
-              return;
-            }
-            if (performance.now() >= deadline) {
-              expireConfirmed();
-              return;
-            }
-            const alreadyStartedLocally =
-              reconcile.negotiationId !== undefined &&
-              (startedNegotiationIdRef.current === reconcile.negotiationId ||
-                (completedNegotiationIdRef.current !== null &&
-                  reconcile.negotiationId <= completedNegotiationIdRef.current));
-            const promoted =
-              reconcile.peerPresent &&
-              reconcile.negotiationId !== undefined &&
-              !alreadyStartedLocally &&
-              (!reconcile.alreadyNegotiating ||
-                reconcile.negotiationId > activeNegotiationIdRef.current ||
-                !isPeerConnected())
-                ? {
-                    negotiationId: reconcile.negotiationId,
-                    initiator: reconcile.role ? reconcile.role === 'host' : false,
-                  }
-                : undefined;
-            finalizeConfirmed(promoted);
-            return;
-          } catch {
-            // Probe timed out or disconnected: keep opening state staged and retry within deadline.
-            if (!isCurrentConfirmation()) return;
-            const remainingAfterErr = deadline - performance.now();
-            if (remainingAfterErr <= 0) {
-              handleReconcileDeadlineExpired();
-              return;
-            }
-            if (remainingAfterErr <= 250) {
-              // Too little time left for another probe, but keep confirmation open until the
-              // deadline so a peer-reconnected notification can still preserve the opening state.
-              await new Promise<void>((resolve) => {
-                guestReconcileCancelRef.current = resolve;
-                guestReconcileTimerRef.current = setTimeout(() => {
-                  guestReconcileTimerRef.current = null;
-                  guestReconcileCancelRef.current = null;
-                  resolve();
-                }, remainingAfterErr);
-              });
-              if (!isCurrentConfirmation()) return;
-              handleReconcileDeadlineExpired();
-              return;
-            }
-            const retryDelay = Math.min(SIGNALING_RETRY_DELAY_MS, remainingAfterErr - 200);
-            await new Promise<void>((resolve) => {
-              guestReconcileCancelRef.current = resolve;
-              guestReconcileTimerRef.current = setTimeout(() => {
-                guestReconcileTimerRef.current = null;
-                guestReconcileCancelRef.current = null;
-                resolve();
-              }, retryDelay);
-            });
-          }
-        }
-      })();
+        });
     };
 
     setMessageHandler((msg: PeerMessage) => {
@@ -986,7 +791,6 @@ export function usePeer() {
           break;
         }
         case 'game-action':
-        case 'new-round':
         case 'round-ready':
         case 'rematch-ready':
         case 'rematch-start':
@@ -1059,36 +863,10 @@ export function usePeer() {
             return;
           }
           passiveRestoreAttemptsRef.current = 0;
-          // If the opponent was waiting for `peer-reconnected` or had an unmatched pending
-          // negotiation we have not started locally, start our matching peer so both sides
-          // use the same negotiation.
-          if (
-            result.success &&
-            result.peerPresent &&
-            result.negotiationId !== undefined
-          ) {
-            if (
-              result.negotiationId >= activeNegotiationIdRef.current &&
-              (completedNegotiationIdRef.current === null ||
-                result.negotiationId > completedNegotiationIdRef.current) &&
-              startedNegotiationIdRef.current !== result.negotiationId
-            ) {
-              // The reconnect deadline is terminal; do not start a replacement after it.
-              if (reconnectingRef.current && performance.now() >= reconnectDeadlineRef.current) return;
-              startedNegotiationIdRef.current = result.negotiationId;
-              activeNegotiationIdRef.current = result.negotiationId;
-              const initiator = result.role ? result.role === 'host' : latest.isHost;
-              const initialSignals = consumePendingFutureSignals(
-                activeNegotiationIdRef.current,
-                roomCode,
-              );
-              ensureReconnectDeadline();
-              void createPeer(initiator, roomCode, {
-                negotiationId: activeNegotiationIdRef.current,
-                ...(initialSignals.length > 0 ? { initialSignals } : {}),
-              });
-              return;
-            }
+          const decision = resolveRejoin(result, negotiationProgress(), latest.isHost, false);
+          if (decision.type === 'start' && decision.target.negotiationId !== null) {
+            startReplacement(roomCode, decision.target);
+            return;
           }
           // Only emit negotiation completion if no newer negotiation superseded this ACK.
           if (
@@ -1158,12 +936,19 @@ export function usePeer() {
       let delivered: boolean;
       if (store.pendingResumeState) {
         const resumed = store.pendingResumeState;
+        if (!matchesSaveRevision(loadSavedGame()?.gameState, resumed)) {
+          cancelConnection();
+          setConnectionError('The saved match changed. Review the latest save before resuming.');
+          return;
+        }
         delivered = isPeerConnected() && sendPeerMessage({ type: 'resume-game', state: resumed });
         provisionalInitialResumeRef.current = resumed;
         store.hydrateGame(resumed);
       } else {
         // Allow tests/debugging to pin a specific deck via ?seed= in the URL.
-        const seedOverride = new URLSearchParams(window.location.search).get('seed')?.trim();
+        const seedOverride = import.meta.env.DEV && !import.meta.env.VITE_SENTRY_DSN
+          ? new URLSearchParams(globalThis.window?.location.search).get('seed')?.trim()
+          : undefined;
         const seed = seedOverride || (
           typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
             ? crypto.randomUUID()
@@ -1300,6 +1085,7 @@ export function usePeer() {
       completedNegotiationIdRef.current = null;
       activeNegotiationIdRef.current = 0;
       if (gameState) {
+        setGameContext(null, 0);
         const resumeToRestore =
           gameState.sequenceNumber > 0 ? gameState : provisionalInitialResumeRef.current;
         provisionalInitialResumeRef.current = null;
@@ -1321,9 +1107,7 @@ export function usePeer() {
         setConnectionStatus('in-lobby');
       }
       setConnectionError(null);
-      void createPeer(true, roomCode, {
-        negotiationId: activeNegotiationIdRef.current,
-      });
+      openPeer(true, roomCode);
     };
 
     const handlePeerJoinCancelled = () => {
@@ -1381,22 +1165,26 @@ export function usePeer() {
         pendingScheduledRetryRef.current = null;
       }
 
-      if (negotiationId !== null) {
-        startedNegotiationIdRef.current = negotiationId;
-        activeNegotiationIdRef.current = negotiationId;
-      }
-
       // A peer-reconnected event also proves the room was reserved.
       unstartedGuestAttempt = null;
-      ensureReconnectDeadline();
-      const initialSignals = consumePendingFutureSignals(
-        activeNegotiationIdRef.current,
-        roomCode,
-      );
-      void createPeer(isHost, roomCode, {
-        negotiationId: activeNegotiationIdRef.current,
-        ...(initialSignals.length > 0 ? { initialSignals } : {}),
-      });
+      startReplacement(roomCode, { negotiationId, initiator: isHost });
+    };
+
+    const handleLobbyExpired = (data?: { roomCode?: string }) => {
+      const store = useGameStore.getState();
+      if (!store.roomCode || store.roomCode !== data?.roomCode || store.gameState) return;
+      cancelConnection();
+      setConnectionError('This table expired. Create a new table to get a fresh invite.');
+    };
+
+    const handleSignalingDisconnect = () => {
+      // The server closes an unreserved lobby as soon as its host leaves.
+      // Once an opening is in flight the server may already have reserved it.
+      const { isHost, connectionStatus, gameState } = useGameStore.getState();
+      if (!isHost || connectionStatus !== 'in-lobby' || gameState ||
+          pendingHostOpening?.sessionId === sessionIdRef.current) return;
+      cancelConnection();
+      setConnectionError('The table closed when the connection dropped. Create a new table to get a fresh invite.');
     };
 
     const handlePeerDisconnected = (data?: { preserved?: boolean; roomCode?: string }) => {
@@ -1502,7 +1290,9 @@ export function usePeer() {
     };
 
     socket.on('connect', handleSignalingConnect);
+    socket.on('disconnect', handleSignalingDisconnect);
     socket.on('signal', handlePendingFutureSignal);
+    socket.on('lobby-expired', handleLobbyExpired);
     socket.on('peer-joined', handlePeerJoined);
     socket.on('peer-join-cancelled', handlePeerJoinCancelled);
     socket.on('peer-reconnected', handlePeerReconnected);
@@ -1520,7 +1310,9 @@ export function usePeer() {
       clearGuestConfirmationState();
       clearReconnectState();
       socket.off('connect', handleSignalingConnect);
+      socket.off('disconnect', handleSignalingDisconnect);
       socket.off('signal', handlePendingFutureSignal);
+      socket.off('lobby-expired', handleLobbyExpired);
       socket.off('peer-joined', handlePeerJoined);
       socket.off('peer-join-cancelled', handlePeerJoinCancelled);
       socket.off('peer-reconnected', handlePeerReconnected);
@@ -1529,16 +1321,16 @@ export function usePeer() {
       disconnectSignaling();
     };
   }, [
+    cancelConnection,
     clearGuestConfirmationState,
     clearOpeningRequest,
     clearReconnectState,
-    consumePendingFutureSignals,
+    openPeer,
     setConnectionStatus,
     setConnectionError,
     initGame,
     receiveResumeGame,
     receiveAction,
-    receiveNextRound,
     receiveRoundReady,
     receiveRematchReady,
     receiveRematchStart,
@@ -1548,8 +1340,8 @@ export function usePeer() {
     receiveReaction,
   ]);
 
-  const hostGame = useCallback(async () => {
-    sessionIdRef.current += 1;
+  const createTable = useCallback(async (savedState: GameState | null) => {
+    const sessionId = ++sessionIdRef.current;
     startedNegotiationIdRef.current = null;
     activeNegotiationIdRef.current = 0;
     completedNegotiationIdRef.current = null;
@@ -1561,39 +1353,12 @@ export function usePeer() {
     setConnectionError(null);
     setPendingResumeState(null);
     await connectSignaling();
-    void getIceServers();
+    if (sessionIdRef.current !== sessionId) return;
     const { code, reconnectToken } = await createSignalingRoom();
-    setRoomCode(code);
-    setReconnectToken(reconnectToken);
-    setIsHost(true);
-    setLocalPlayer(0);
-    setConnectionStatus('in-lobby');
-  }, [
-    clearGuestConfirmationState,
-    clearReconnectState,
-    setConnectionError,
-    setPendingResumeState,
-    setRoomCode,
-    setReconnectToken,
-    setIsHost,
-    setLocalPlayer,
-    setConnectionStatus,
-  ]);
-
-  const resumeGame = useCallback(async (savedState: GameState) => {
-    sessionIdRef.current += 1;
-    startedNegotiationIdRef.current = null;
-    activeNegotiationIdRef.current = 0;
-    completedNegotiationIdRef.current = null;
-    provisionalInitialResumeRef.current = null;
-    pendingRejoinRequestsRef.current = 0;
-    unconfirmedGuestStartRef.current = null;
-    clearGuestConfirmationState();
-    clearReconnectState();
-    setConnectionError(null);
-    await connectSignaling();
-    void getIceServers();
-    const { code, reconnectToken } = await createSignalingRoom();
+    if (sessionIdRef.current !== sessionId) {
+      leaveSignalingRoom({ code, role: 'host', token: reconnectToken });
+      return;
+    }
     setPendingResumeState(savedState);
     setRoomCode(code);
     setReconnectToken(reconnectToken);
@@ -1611,6 +1376,9 @@ export function usePeer() {
     setLocalPlayer,
     setConnectionStatus,
   ]);
+
+  const hostGame = useCallback(() => createTable(null), [createTable]);
+  const resumeGame = useCallback((state: GameState) => createTable(state), [createTable]);
 
   const joinGame = useCallback(async (code: string) => {
     const normalizedCode = code.trim().toUpperCase();
@@ -1646,7 +1414,6 @@ export function usePeer() {
     try {
       await connectSignaling();
       if (sessionIdRef.current !== mySessionId) return;
-      void getIceServers();
 
       if (savedUnconfirmed) {
         // Stop if the room was explicitly closed while signaling was connecting.
@@ -1707,15 +1474,8 @@ export function usePeer() {
       setLocalPlayer(1);
       setConnectionStatus('connecting');
 
-      const initialSignals = consumePendingFutureSignals(
-        activeNegotiationIdRef.current,
-        normalizedCode,
-      );
       awaitingInitialJoinPeerRef.current = false;
-      void createPeer(false, normalizedCode, {
-        negotiationId: activeNegotiationIdRef.current,
-        ...(initialSignals.length > 0 ? { initialSignals } : {}),
-      });
+      openPeer(false, normalizedCode);
     } finally {
       if (sessionIdRef.current === mySessionId) {
         pendingJoinRoomCodeRef.current = null;
@@ -1725,7 +1485,7 @@ export function usePeer() {
   }, [
     clearGuestConfirmationState,
     clearReconnectState,
-    consumePendingFutureSignals,
+    openPeer,
     setConnectionError,
     setPendingResumeState,
     setRoomCode,
@@ -1734,26 +1494,6 @@ export function usePeer() {
     setLocalPlayer,
     setConnectionStatus,
   ]);
-
-  const cancelConnection = useCallback(() => {
-    const { roomCode, reconnectToken, isHost } = useGameStore.getState();
-    sessionIdRef.current += 1;
-    startedNegotiationIdRef.current = null;
-    activeNegotiationIdRef.current = 0;
-    completedNegotiationIdRef.current = null;
-    provisionalInitialResumeRef.current = null;
-    pendingRejoinRequestsRef.current = 0;
-    unconfirmedGuestStartRef.current = null;
-    clearGuestConfirmationState();
-    clearReconnectState();
-    const credentials =
-      roomCode && reconnectToken
-        ? { code: roomCode, role: (isHost ? 'host' : 'guest') as 'host' | 'guest', token: reconnectToken }
-        : undefined;
-    leaveSignalingRoom(credentials, { disconnectAfter: true });
-    destroyPeer();
-    useGameStore.getState().resetConnection();
-  }, [clearGuestConfirmationState, clearReconnectState]);
 
   return { hostGame, resumeGame, joinGame, cancelConnection };
 }

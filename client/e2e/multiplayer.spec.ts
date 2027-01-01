@@ -34,34 +34,13 @@ test('a WebKit guest plays a trick with a Chromium host', { tag: '@webkit' }, as
   const hostBrowser = await chromium.launch();
   try {
     const host = await hostBrowser.newPage({ baseURL, reducedMotion: 'reduce' });
-    // In CI, give both browsers a local fallback if they can't resolve each
-    // other's host candidates. Keep normal ICE selection for this match.
-    if (process.env.PLAYWRIGHT_TURN === '1') {
-      await Promise.all([configureLocalTurn(host), configureLocalTurn(page)]);
-    }
     await playFirstTrick(host, page);
   } finally {
     await hostBrowser.close();
   }
 });
 
-async function configureLocalTurn(page: Page) {
-  await page.route('**/ice-servers', (route) =>
-    route.fulfill({
-      headers: { 'Access-Control-Allow-Origin': '*' },
-      json: {
-        iceServers: [{
-          urls: 'turn:127.0.0.1:3479',
-          username: 'belote-test',
-          credential: 'belote-test',
-        }],
-      },
-    }),
-  );
-}
-
 async function forceTurn(page: Page) {
-  await configureLocalTurn(page);
   await page.addInitScript(() => {
     const NativePeerConnection = window.RTCPeerConnection;
     window.RTCPeerConnection = class extends NativePeerConnection {

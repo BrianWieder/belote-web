@@ -46,11 +46,19 @@ Open `http://localhost:5173` to play.
 
 ## How It Works
 
+Play with people you trust. Both browsers can reconstruct the entire deal, including hidden cards, from the shared seed. The signaling server does not referee play or enforce competitive fairness.
+
 1. **Lobby** -- The host creates a room via the signaling server. The guest joins with its invite link or code. Both browsers must use a compatible game version before the deal starts.
 2. **WebRTC handshake** -- The signaling server supplies STUN/TURN configuration through `GET /ice-servers` and relays ICE candidates and SDP offers and answers through Socket.io.
 3. **Opening deal** -- Once the data channel opens, the host reserves both seats and sends the seed and table options directly to the guest. Both browsers compute the same deal. For a resumed match, the host sends a saved snapshot.
 4. **Gameplay and recovery** -- The browsers exchange bids, card plays, reactions, and ready checks directly. If the connection drops, the client attempts to reconnect for 18 seconds. The server holds reserved seats for up to two minutes after a signaling disconnect. A guest who missed the opening deal can request a fresh snapshot from the host.
 5. **Scoring** -- The first player to reach the table's target score wins. Rounds are scored with trick points, the last-trick bonus, Belote, Dedans (failed contract), and optional Capot.
+
+An unused lobby expires after one hour. The waiting players are notified and can create a fresh invite. Connected matches can continue past the hour and retain the same reconnect window.
+
+The browser keeps one host save and one solo save. Starting another multiplayer match as host replaces the previous host save when the deal starts. Saves use local storage and Web Locks to check the match and revision before updating or deleting a save. If another tab takes over or browser storage or locking is unavailable, you can continue playing with a warning that progress is unsaved. Use HTTPS or localhost for Web Locks.
+
+Optional Sentry game reports use a random identifier local to each player's session. The game context and breadcrumbs exclude the deal seed and are cleared on exit. The `?seed=` testing override is available only in a development build without a Sentry DSN.
 
 ## Game Rules
 
@@ -74,10 +82,14 @@ Belote Maniee is a two-player French trick-taking card game using a 32-card deck
 |----------|---------|-------------|
 | `PORT` | `3001` | Signaling server listen port |
 | `CLIENT_URL` | `http://localhost:5173` | Allowed CORS origin(s); supports comma-separated origins (e.g. `https://a.com,https://b.com`) |
-| `METERED_DOMAIN` | -- | Metered TURN domain (e.g. `myapp.metered.live`) for retrieving TURN credentials via `GET /ice-servers` |
+| `TURN_URLS` | -- | Comma-separated TURN URLs for coturn REST authentication, e.g. `turn:relay.example.com:3478,turns:relay.example.com:443` |
+| `TURN_SHARED_SECRET` | -- | Shared secret for the configured relay. Keep it on the server and in coturn. |
+| `TURN_TTL_SECONDS` | `3600` | Lifetime of each coturn credential, 60 to 86400 seconds |
+| `METERED_DOMAIN` | -- | Alternative Metered domain for an existing credential, e.g. `myapp.metered.live` |
 | `METERED_APP_NAME` | -- | Alternative to `METERED_DOMAIN` (bare app name expanded to `<name>.metered.live`) |
-| `METERED_API_KEY` | -- | Credential-scoped Metered API key paired with `METERED_DOMAIN` or `METERED_APP_NAME` (credential expiry/rotation is configured separately in Metered) |
-| `TURN_USERNAME` | -- | Static Metered TURN username (fallback when Metered API vars are not configured) |
+| `METERED_API_KEY` | -- | Credential-scoped Metered API key paired with the domain or app name |
+| `METERED_CREDENTIAL_EXPIRES_AT` | -- | Optional provider expiry in ISO 8601 UTC format. Omit to disable caching of Metered responses. |
+| `TURN_USERNAME` | -- | Legacy static Metered fallback. Leave unset to avoid long-lived credentials. |
 | `TURN_CREDENTIAL` | -- | Static Metered TURN credential paired with `TURN_USERNAME` |
 
 ### Client (`client/`)
@@ -90,7 +102,9 @@ Belote Maniee is a two-player French trick-taking card game using a 32-card deck
 | `SENTRY_ORG` | -- | Optional Sentry organization slug paired with `SENTRY_AUTH_TOKEN` |
 | `SENTRY_PROJECT` | -- | Optional Sentry project slug paired with `SENTRY_AUTH_TOKEN` |
 
-> Legacy `VITE_TURN_USERNAME` and `VITE_TURN_CREDENTIAL` client env vars remain supported as a backwards-compatible fallback if the server only returns STUN servers, but TURN credentials should be configured on the server instead.
+> Configure [TURN on the signaling server](server/README.md#ice--turn-servers) and deploy it before updating clients. Remove any old browser-side TURN variables and rotate credentials previously embedded in builds. Older clients receive STUN only until refreshed.
+
+Both players should refresh after rollout. Match protocol version 2 requires mutual readiness to advance a round and drops the old `new-round` message. The save format remains version 1.
 
 ## Testing
 

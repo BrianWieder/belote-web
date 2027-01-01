@@ -137,6 +137,26 @@ test.describe('Two-player Belote game', () => {
     await expect(hostPage.getByTestId('tableau-0')).toBeVisible();
   });
 
+  test('discarding a host save in a second tab warns the host and prevents later autosaves', async () => {
+    await hostPage.goto('/');
+    await hostPage.getByTestId('create-room').click();
+    const code = (await hostPage.getByTestId('room-code').textContent())!.trim();
+    await guestPage.goto('/?join=' + code);
+    await expect(hostPage.getByTestId('game-board')).toBeVisible({ timeout: 15_000 });
+
+    const lobby = await hostContext.newPage();
+    await lobby.goto('/');
+    await lobby.getByTestId('discard-saved-game').click();
+    await expect(hostPage.getByTestId('host-save-warning')).toContainText('no longer being saved');
+
+    await guestPage.getByTestId('bid-take').click();
+    await expect(hostPage.getByTestId('play-area')).toBeVisible();
+    await expect(hostPage.getByTestId('host-save-warning')).toBeVisible();
+    await lobby.reload();
+    await expect(lobby.getByTestId('create-room')).toBeVisible();
+    await expect(lobby.getByTestId('saved-game-card')).toHaveCount(0);
+  });
+
   test('host saves match in localStorage and resumes with a new room code', async () => {
     // 1. Start a match and play 2 tricks
     await hostPage.goto('/');

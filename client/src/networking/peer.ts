@@ -11,7 +11,6 @@ export type PeerMessage =
   | { type: 'sync-seed'; seed: string; dealer: 0 | 1; options?: MatchOptions }
   | { type: 'resume-game'; state: GameState }
   | { type: 'game-action'; action: GameAction; seq: number }
-  | { type: 'new-round'; seq?: number }
   | { type: 'round-ready'; round: number }
   | { type: 'rematch-ready' }
   | { type: 'rematch-start'; seed: string; dealer: 0 | 1; options?: MatchOptions }
@@ -28,6 +27,7 @@ export type SignalPayload =
   | { type: 'candidate'; candidate: RTCIceCandidateInit; negotiationId?: number };
 
 export interface CreatePeerOptions {
+  reconnectToken?: string | null;
   /** Timeout (ms) waiting for initial data channel open. 0 disables it. */
   setupTimeoutMs?: number;
   /** Grace window (ms) before transient ICE 'disconnected' becomes 'disconnected'. */
@@ -46,8 +46,8 @@ export interface GetIceServersOptions {
   timeoutMs?: number;
   cacheTtlMs?: number;
   now?: () => number;
-  legacyTurnUsername?: string;
-  legacyTurnCredential?: string;
+  roomCode?: string;
+  reconnectToken?: string | null;
 }
 
 type MessageHandler = (msg: PeerMessage) => void;
@@ -109,35 +109,6 @@ function cloneIceServers(servers: readonly RTCIceServer[]): RTCIceServer[] {
     ...server,
     urls: Array.isArray(server.urls) ? [...server.urls] : server.urls,
   }));
-}
-
-function buildLegacyTurnServers(
-  username?: string,
-  credential?: string,
-): RTCIceServer[] {
-  if (!username || !credential) return [];
-  return [
-    {
-      urls: 'turn:global.relay.metered.ca:80',
-      username,
-      credential,
-    },
-    {
-      urls: 'turn:global.relay.metered.ca:80?transport=tcp',
-      username,
-      credential,
-    },
-    {
-      urls: 'turn:global.relay.metered.ca:443',
-      username,
-      credential,
-    },
-    {
-      urls: 'turns:global.relay.metered.ca:443?transport=tcp',
-      username,
-      credential,
-    },
-  ];
 }
 
 export function hasTurnServer(servers: readonly RTCIceServer[]): boolean {
@@ -264,27 +235,25 @@ function buildIceServersEndpoint(serverUrl: string): string {
 
 async function fetchIceServersFromServer(
   options: GetIceServersOptions = {},
-): Promise<{ servers: RTCIceServer[]; cacheable: boolean }> {
+): Promise<{ servers: RTCIceServer[]; maxAgeMs: number }> {
   const {
     serverUrl = SERVER_URL,
     fetchImpl = fetch,
     timeoutMs = ICE_SERVERS_TIMEOUT_MS,
   } = options;
-  const legacyTurnUsername =
-    'legacyTurnUsername' in options
-      ? options.legacyTurnUsername
-      : import.meta.env.VITE_TURN_USERNAME;
-  const legacyTurnCredential =
-    'legacyTurnCredential' in options
-      ? options.legacyTurnCredential
-      : import.meta.env.VITE_TURN_CREDENTIAL;
-
   const endpoint = buildIceServersEndpoint(serverUrl);
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
 
   try {
-    const response = await fetchImpl(endpoint, { signal: controller.signal });
+    const { roomCode, reconnectToken } = options;
+    const response = await fetchImpl(endpoint, {
+      signal: controller.signal,
+      redirect: 'error',
+      headers: roomCode && reconnectToken
+        ? { 'X-Room-Code': roomCode, Authorization: `Bearer ${reconnectToken}` }
+        : undefined,
+    });
     if (!response.ok) {
       throw new Error(`HTTP ${response.status}`);
     }
@@ -306,31 +275,14 @@ async function fetchIceServersFromServer(
       throw new Error('Server returned no valid ICE servers');
     }
 
-    if (hasTurnServer(serverIceServers)) {
-      return { servers: cloneIceServers(serverIceServers), cacheable: true };
-    }
-
-    // Backwards-compatible fallback: if the server returned STUN-only and
-    // legacy client TURN env vars are configured, append them. Do not cache
-    // degraded STUN-only responses so retries can pick up TURN once recovered.
-    const legacyTurn = buildLegacyTurnServers(
-      legacyTurnUsername,
-      legacyTurnCredential,
-    );
-    return {
-      servers: [...cloneIceServers(serverIceServers), ...legacyTurn],
-      cacheable: legacyTurn.length > 0,
-    };
+    const lifetime = (payload as { maxAgeMs?: unknown }).maxAgeMs;
+    const maxAgeMs = hasTurnServer(serverIceServers) &&
+      typeof lifetime === 'number' && Number.isFinite(lifetime) && lifetime > 0
+      ? lifetime : 0;
+    return { servers: serverIceServers, maxAgeMs };
   } catch (err) {
     console.warn('Failed to fetch ICE servers from signaling server, using fallback:', err);
-    const legacyTurn = buildLegacyTurnServers(
-      legacyTurnUsername,
-      legacyTurnCredential,
-    );
-    return {
-      servers: [...cloneIceServers(DEFAULT_STUN_SERVERS), ...legacyTurn],
-      cacheable: false,
-    };
+    return { servers: cloneIceServers(DEFAULT_STUN_SERVERS), maxAgeMs: 0 };
   } finally {
     clearTimeout(timer);
   }
@@ -340,12 +292,14 @@ export async function getIceServers(
   options?: GetIceServersOptions,
 ): Promise<RTCIceServer[]> {
   const serverUrl = options?.serverUrl ?? SERVER_URL;
-  const endpoint = `${serverUrl.replace(/\/+$/, '')}/ice-servers`;
+  // Never share a seat's credentials with another table or a new occupant.
+  const endpoint = JSON.stringify([buildIceServersEndpoint(serverUrl), options?.roomCode, options?.reconnectToken]);
   const now = options?.now ?? Date.now;
   const cacheTtlMs = options?.cacheTtlMs ?? ICE_SERVERS_CACHE_TTL_MS;
 
+  const requestedAt = now();
   const cached = iceServersCache.get(endpoint);
-  if (cached && now() < cached.expiresAt) {
+  if (cached && requestedAt < cached.expiresAt) {
     return cloneIceServers(cached.servers);
   }
 
@@ -357,10 +311,12 @@ export async function getIceServers(
 
   const cacheGen = iceCacheGeneration;
   const request = fetchIceServersFromServer(options).then(
-    ({ servers, cacheable }) => {
+    ({ servers, maxAgeMs }) => {
       if (cacheGen === iceCacheGeneration) {
-        if (cacheable && cacheTtlMs > 0) {
-          iceServersCache.set(endpoint, { servers, expiresAt: now() + cacheTtlMs });
+        const expiresAt = requestedAt + Math.min(cacheTtlMs, maxAgeMs);
+        if (expiresAt > now()) {
+          iceServersCache.clear(); // Only one active seat in this tab.
+          iceServersCache.set(endpoint, { servers, expiresAt });
         } else {
           iceServersCache.delete(endpoint);
         }
@@ -443,8 +399,6 @@ export function isPeerMessage(value: unknown): value is PeerMessage {
       return isValidResumableGameState(msg.state);
     case 'game-action':
       return isValidGameAction(msg.action) && isNonNegativeInt(msg.seq);
-    case 'new-round':
-      return msg.seq === undefined || isNonNegativeInt(msg.seq);
     case 'round-ready':
       return isNonNegativeInt(msg.round) && msg.round >= 1;
     case 'rematch-ready':
@@ -1044,7 +998,7 @@ export async function createPeer(
     return;
   }
 
-  const iceServers = await getIceServers();
+  const iceServers = await getIceServers({ roomCode: code, reconnectToken: options.reconnectToken });
   if (gen !== generation) return;
   initializePeerConnection(gen, isInitiator, iceServers, iceDisconnectGraceMs);
 }

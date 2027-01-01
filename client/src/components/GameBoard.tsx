@@ -3,6 +3,7 @@ import { useGame } from '../hooks/useGame';
 import { useGameFeedback } from '../hooks/useGameFeedback';
 import { useKeyboardShortcuts } from '../hooks/useKeyboardShortcuts';
 import { useGameStore } from '../store/gameStore';
+import { SAVED_GAME_STORAGE_KEY } from '../store/savedGame';
 import { destroyPeer } from '../networking/peer';
 import { disconnectSignaling, leaveRoom } from '../networking/signaling';
 import { BiddingUI } from './BiddingUI';
@@ -24,7 +25,8 @@ export function GameBoard({ onReturnToLobby }: GameBoardProps) {
   const { gameState, localPlayer, isConnected, isMyTurn, bidTake, bidPass } = useGame();
   const connectionStatus = useGameStore((s) => s.connectionStatus);
   const gameMode = useGameStore((s) => s.gameMode);
-  const hostGameSaved = useGameStore((s) => s.hostGameSaved);
+  const hostSaveStatus = useGameStore((s) => s.hostSaveStatus);
+  const hostGameSaved = hostSaveStatus === 'saved';
   const botSaveStatus = useGameStore((s) => s.botSaveStatus);
   const resetConnection = useGameStore((s) => s.resetConnection);
   const twoTapPlay = useGameStore((s) => s.twoTapPlay);
@@ -49,6 +51,18 @@ export function GameBoard({ onReturnToLobby }: GameBoardProps) {
     onClearSelection: clearSelection,
   });
 
+  useEffect(() => {
+    if (!hostGameSaved) return;
+    const checkSave = useGameStore.getState().checkHostSave;
+    const handleStorage = (event: StorageEvent) => {
+      if (event.key === null || event.key === SAVED_GAME_STORAGE_KEY) checkSave();
+    };
+    window.addEventListener('storage', handleStorage);
+    // Cover any changes made between the lock release and this subscription.
+    checkSave();
+    return () => window.removeEventListener('storage', handleStorage);
+  }, [hostGameSaved]);
+
   // Tapping anywhere outside a playable card clears any pending 2-tap selection.
   useEffect(() => {
     if (!selectedCardKey) return;
@@ -69,6 +83,7 @@ export function GameBoard({ onReturnToLobby }: GameBoardProps) {
   if (!gameState) return null;
 
   const isBotMode = gameMode === 'bot';
+  const saveStatus = isBotMode ? botSaveStatus : hostSaveStatus;
   const isBidding =
     gameState.phase === 'bidding-round1' ||
     gameState.phase === 'bidding-round2' ||
@@ -107,17 +122,17 @@ export function GameBoard({ onReturnToLobby }: GameBoardProps) {
           {!isBotMode && <ReactionPopoverButton />}
         </div>
 
-        {isBotMode && gameState.phase !== 'game-over' && (
-          botSaveStatus === 'conflict' || botSaveStatus === 'unavailable'
+        {gameState.phase !== 'game-over' && (
+          saveStatus === 'conflict' || saveStatus === 'unavailable'
         ) && (
           <p
             role="status"
-            data-testid="solo-save-warning"
+            data-testid={isBotMode ? 'solo-save-warning' : 'host-save-warning'}
             className="w-full max-w-lg rounded-xl bg-[#4b3812]/90 border border-[#d4a84b]/45 px-4 py-2 text-xs sm:text-sm text-[#f4d78b]"
           >
-            {botSaveStatus === 'conflict'
-              ? 'The saved solo game changed. Progress in this tab is no longer being saved.'
-              : 'Solo progress couldn’t be saved in this browser. You can keep playing.'}
+            {saveStatus === 'conflict'
+              ? `The saved ${isBotMode ? 'solo game' : 'match'} changed. Progress in this tab is no longer being saved.`
+              : `${isBotMode ? 'Solo' : 'Match'} progress couldn’t be saved in this browser. You can keep playing.`}
           </p>
         )}
 

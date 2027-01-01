@@ -1,5 +1,5 @@
-import { describe, it, expect, vi } from 'vitest';
-import { createInitialState, applyAction } from '../../game/engine';
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import { createInitialState, applyAction, startNewRound } from '../../game/engine';
 import { cardToString, DEFAULT_MATCH_OPTIONS } from '../../game/types';
 import { getPlayableCards } from '../../game/validation';
 import {
@@ -42,7 +42,66 @@ function createMemoryStorage(): Storage {
 }
 
 describe('savedGame persistence', () => {
-  it('saves and loads an in-progress playing state round-trip', () => {
+  beforeEach(() => {
+    vi.stubGlobal('navigator', { locks: { request: (_key: string, update: () => unknown) => update() } });
+  });
+  afterEach(() => { vi.unstubAllGlobals(); });
+
+  it('protects a host save against stale moves, completion, discard and resurrection', async () => {
+    const storage = createMemoryStorage();
+    const request = vi.fn(async (_key: string, update: () => unknown) => update());
+    vi.stubGlobal('navigator', { locks: { request } });
+    const first = createInitialState('test', 0);
+    const move = applyAction(first, 1, { type: 'bid-take' });
+    const otherMove = applyAction(first, 1, { type: 'bid-pass' });
+    const second = createInitialState('replacement', 1);
+    expect(await saveHostGame(first, 'empty', storage)).toBe('saved');
+    expect(await Promise.all([
+      saveHostGame(move, first, storage),
+      saveHostGame(otherMove, first, storage),
+    ])).toEqual(['saved', 'conflict']);
+    expect(loadSavedGame(storage)?.gameState).toEqual(move);
+
+    expect(await saveHostGame(second, move, storage)).toBe('saved');
+    expect(await clearSavedGame(move, storage)).toBe('conflict');
+    expect(await saveHostGame({ ...move, phase: 'game-over' }, move, storage)).toBe('conflict');
+    expect(loadSavedGame(storage)?.gameState).toEqual(second);
+    expect(await clearSavedGame(second, storage)).toBe('saved');
+    expect(await saveHostGame(move, second, storage)).toBe('conflict');
+    expect(loadSavedGame(storage)).toBeNull();
+    expect(request).toHaveBeenCalledWith(SAVED_GAME_STORAGE_KEY, expect.any(Function));
+  });
+
+  it('validates every phase and rejects impossible cards, turns and results', () => {
+    let state = createInitialState('test', 0);
+    expect(isValidGameState({ ...state, trumpCard: null })).toBe(false);
+    expect(isValidGameState({ ...state, phase: 'round-over' })).toBe(false);
+    expect(isValidGameState({ ...state, deck: [state.hands[0][0], ...state.deck.slice(1)] })).toBe(false);
+    for (let i = 0; i < 4; i++) {
+      state = applyAction(state, state.currentPlayer, { type: 'bid-pass' });
+      expect(isValidGameState(state)).toBe(true);
+    }
+    expect(state.phase).toBe('bidding-forced');
+    expect(isValidGameState({ ...state, taker: null })).toBe(false);
+    state = applyAction(state, state.currentPlayer, { type: 'bid-choose', suit: 'hearts' });
+    expect(isValidGameState({ ...state, trumpSuit: null })).toBe(false);
+    expect(isValidGameState({ ...state, taker: null })).toBe(false);
+    expect(isValidGameState({ ...state, currentPlayer: state.dealer })).toBe(false);
+    for (let i = 0; i < 32; i++) {
+      state = applyAction(state, state.currentPlayer, {
+        type: 'play-card', card: cardToString(getPlayableCards(state)[0]),
+      });
+      expect(isValidGameState(state)).toBe(true);
+    }
+    expect(state.phase).toBe('round-over');
+    expect(isValidGameState({ ...state, roundScores: [], gameScore: [0, 0] })).toBe(false);
+    expect(isValidGameState({ ...state, gameScore: [42, 56] })).toBe(false);
+    expect(isValidGameState({ ...state, tricksWon: [[], []] })).toBe(false);
+    expect(isValidGameState(startNewRound(state))).toBe(true);
+    expect(isValidGameState({ ...state, options: undefined })).toBe(true);
+  });
+
+  it('saves and loads an in-progress playing state round-trip', async () => {
     const storage = createMemoryStorage();
     const initial = createInitialState('resume-seed', 0);
     const playing = applyAction(initial, initial.currentPlayer, { type: 'bid-take' });
@@ -52,7 +111,7 @@ describe('savedGame persistence', () => {
       card: cardToString(playable[0]),
     });
 
-    saveHostGame(afterCard, storage);
+    await saveHostGame(afterCard, 'empty', storage);
 
     const loaded = loadSavedGame(storage);
     expect(loaded).not.toBeNull();
@@ -60,14 +119,14 @@ describe('savedGame persistence', () => {
     expect(loaded!.gameState).toEqual(afterCard);
   });
 
-  it('clears saved game when phase reaches game-over', () => {
+  it('clears saved game when phase reaches game-over', async () => {
     const storage = createMemoryStorage();
     const initial = createInitialState('finish-seed', 0);
-    saveHostGame(initial, storage);
+    await saveHostGame(initial, 'empty', storage);
     expect(loadSavedGame(storage)).not.toBeNull();
 
     const finished = { ...initial, phase: 'game-over' as const };
-    saveHostGame(finished, storage);
+    await saveHostGame(finished, initial, storage);
     expect(loadSavedGame(storage)).toBeNull();
     expect(storage.getItem(SAVED_GAME_STORAGE_KEY)).toBeNull();
   });
@@ -87,7 +146,7 @@ describe('savedGame persistence', () => {
     vi.stubGlobal('navigator', { locks: { request } });
 
     try {
-      saveHostGame(host, storage);
+      await saveHostGame(host, 'empty', storage);
       await expect(saveBotGame(solo, 'casual', 'empty', storage)).resolves.toBe('saved');
       const other = createInitialState('another-solo-save', 1);
       await expect(Promise.all([
@@ -124,11 +183,11 @@ describe('savedGame persistence', () => {
     }
   });
 
-  it('discards corrupted JSON or mismatched version safely', () => {
+  it('ignores corrupted JSON or mismatched version safely', () => {
     const storage = createMemoryStorage();
     storage.setItem(SAVED_GAME_STORAGE_KEY, '{not valid json');
     expect(loadSavedGame(storage)).toBeNull();
-    expect(storage.getItem(SAVED_GAME_STORAGE_KEY)).toBeNull();
+    expect(storage.getItem(SAVED_GAME_STORAGE_KEY)).not.toBeNull();
 
     const initial = createInitialState('v2-seed', 0);
     storage.setItem(
@@ -136,14 +195,14 @@ describe('savedGame persistence', () => {
       JSON.stringify({ version: 2, savedAt: Date.now(), gameState: initial }),
     );
     expect(loadSavedGame(storage)).toBeNull();
-    expect(storage.getItem(SAVED_GAME_STORAGE_KEY)).toBeNull();
+    expect(storage.getItem(SAVED_GAME_STORAGE_KEY)).not.toBeNull();
   });
 
   it('rejects game-over or malformed game states in validator', () => {
     const initial = createInitialState('validate-seed', 0);
     expect(isValidResumableGameState(initial)).toBe(true);
     expect(isValidResumableGameState({ ...initial, phase: 'game-over' })).toBe(false);
-    expect(isValidGameState({ ...initial, phase: 'game-over' })).toBe(true);
+    expect(isValidGameState({ ...initial, phase: 'game-over' })).toBe(false);
     expect(isValidGameState({ ...initial, phase: 'bogus-phase' })).toBe(false);
     expect(isValidResumableGameState({ ...initial, seed: '' })).toBe(false);
     expect(isValidResumableGameState({ ...initial, hands: [initial.hands[0]] })).toBe(false);
@@ -164,20 +223,22 @@ describe('savedGame persistence', () => {
     ).toBe(false);
   });
 
-  it('saveHostGame returns false when storage throws', () => {
+  it('saveHostGame reports unavailable when storage throws', async () => {
     const failingStorage = {
       ...createMemoryStorage(),
       setItem() {
         throw new Error('QuotaExceededError');
       },
     };
-    expect(saveHostGame(createInitialState('quota-seed', 0), failingStorage)).toBe(false);
+    await expect(saveHostGame(createInitialState('quota-seed', 0), 'empty', failingStorage))
+      .resolves.toBe('unavailable');
   });
 
-  it('clearSavedGame removes the entry', () => {
+  it('clearSavedGame removes the entry', async () => {
     const storage = createMemoryStorage();
-    saveHostGame(createInitialState('clear-seed', 0), storage);
-    clearSavedGame(storage);
+    const initial = createInitialState('clear-seed', 0);
+    await saveHostGame(initial, 'empty', storage);
+    await clearSavedGame(initial, storage);
     expect(loadSavedGame(storage)).toBeNull();
   });
 
@@ -214,13 +275,13 @@ describe('savedGame persistence', () => {
     expect(loaded!.gameState.options).toEqual(DEFAULT_MATCH_OPTIONS);
   });
 
-  it('round-trips custom match options and rejects malformed options', () => {
+  it('round-trips custom match options and rejects malformed options', async () => {
     const storage = createMemoryStorage();
     const custom = createInitialState('custom-opts-seed', 0, {
       targetScore: 500,
       capotEnabled: true,
     });
-    saveHostGame(custom, storage);
+    await saveHostGame(custom, 'empty', storage);
 
     const loaded = loadSavedGame(storage);
     expect(loaded).not.toBeNull();

@@ -223,6 +223,7 @@ describe('client ICE servers fetching and fallback', () => {
       expect(String(input)).toBe('https://signal.example.com/ice-servers');
       return new Response(
         JSON.stringify({
+          maxAgeMs: 90_000,
           iceServers: [
             { urls: 'stun:stun.l.google.com:19302' },
             {
@@ -241,8 +242,6 @@ describe('client ICE servers fetching and fallback', () => {
       fetchImpl: mockFetch,
       now: () => currentTime,
       cacheTtlMs: 60_000,
-      legacyTurnUsername: 'legacy-u',
-      legacyTurnCredential: 'legacy-p',
     });
 
     expect(fetchCount).toBe(1);
@@ -291,8 +290,6 @@ describe('client ICE servers fetching and fallback', () => {
     const first = await getIceServers({
       serverUrl: 'http://localhost:3001',
       fetchImpl: mockFetch,
-      legacyTurnUsername: undefined,
-      legacyTurnCredential: undefined,
     });
     expect(calls).toBe(1);
     expect(hasTurnServer(first)).toBe(false);
@@ -300,36 +297,38 @@ describe('client ICE servers fetching and fallback', () => {
     const second = await getIceServers({
       serverUrl: 'http://localhost:3001',
       fetchImpl: mockFetch,
-      legacyTurnUsername: undefined,
-      legacyTurnCredential: undefined,
     });
     expect(calls).toBe(2);
     expect(hasTurnServer(second)).toBe(true);
   });
 
-  it('appends legacy client TURN credentials when server returns STUN-only', async () => {
-    const mockFetch: typeof fetch = async () =>
-      new Response(
-        JSON.stringify({
-          iceServers: [{ urls: 'stun:stun.l.google.com:19302' }],
-        }),
-        { status: 200, headers: { 'Content-Type': 'application/json' } },
-      );
-
-    const servers = await getIceServers({
-      serverUrl: 'http://localhost:3001',
-      fetchImpl: mockFetch,
-      legacyTurnUsername: 'legacy-u',
-      legacyTurnCredential: 'legacy-p',
-    });
-
-    expect(servers).toHaveLength(5);
-    expect(hasTurnServer(servers)).toBe(true);
-    expect(servers[1].username).toBe('legacy-u');
-    expect(servers[1].credential).toBe('legacy-p');
+  it('limits reuse to the authorized seat and the remaining server lifetime including request delay', async () => {
+    let now = 0;
+    const calls: Headers[] = [];
+    const fetchImpl: typeof fetch = async (_url, init) => {
+      calls.push(new Headers(init?.headers));
+      now += 100;
+      return Response.json({
+        maxAgeMs: 1_000,
+        iceServers: [{ urls: 'turn:relay.example:3478', username: 'u', credential: 'p' }],
+      });
+    };
+    const seat = { roomCode: 'ROOM', reconnectToken: 'token', fetchImpl, now: () => now };
+    await Promise.all([getIceServers(seat), getIceServers(seat)]);
+    expect(calls).toHaveLength(1);
+    expect(calls[0].get('Authorization')).toBe('Bearer token');
+    expect(calls[0].get('X-Room-Code')).toBe('ROOM');
+    now = 999;
+    await getIceServers(seat);
+    expect(calls).toHaveLength(1);
+    now = 1000;
+    await getIceServers(seat);
+    await getIceServers({ ...seat, reconnectToken: 'new-token' });
+    await getIceServers({ ...seat, roomCode: 'DIFF' });
+    expect(calls).toHaveLength(4);
   });
 
-  it('falls back to default STUN + legacy TURN when server request fails or times out', async () => {
+  it('falls back to default STUN and retries after failed requests', async () => {
     let calls = 0;
     const failingFetch: typeof fetch = async () => {
       calls++;
@@ -339,24 +338,19 @@ describe('client ICE servers fetching and fallback', () => {
     const servers = await getIceServers({
       serverUrl: 'http://localhost:3001',
       fetchImpl: failingFetch,
-      legacyTurnUsername: 'legacy-u',
-      legacyTurnCredential: 'legacy-p',
     });
 
     expect(calls).toBe(1);
-    expect(servers).toHaveLength(DEFAULT_STUN_SERVERS.length + 4);
-    expect(servers[DEFAULT_STUN_SERVERS.length].username).toBe('legacy-u');
+    expect(servers).toEqual([...DEFAULT_STUN_SERVERS]);
 
     await getIceServers({
       serverUrl: 'http://localhost:3001',
       fetchImpl: failingFetch,
-      legacyTurnUsername: undefined,
-      legacyTurnCredential: undefined,
     });
     expect(calls).toBe(2);
   });
 
-  it('falls back to default STUN-only when server fails and no legacy env vars exist', async () => {
+  it('falls back to default STUN-only on request timeout', async () => {
     const slowFetch: typeof fetch = (_input, init) =>
       new Promise((_resolve, reject) => {
         init?.signal?.addEventListener('abort', () => {
@@ -368,8 +362,6 @@ describe('client ICE servers fetching and fallback', () => {
       serverUrl: 'http://localhost:3001',
       fetchImpl: slowFetch,
       timeoutMs: 20,
-      legacyTurnUsername: undefined,
-      legacyTurnCredential: undefined,
     });
 
     expect(servers).toEqual([...DEFAULT_STUN_SERVERS]);
@@ -403,8 +395,6 @@ describe('client ICE servers fetching and fallback', () => {
     const first = await getIceServers({
       serverUrl: 'http://localhost:3001',
       fetchImpl: mockFetch,
-      legacyTurnUsername: undefined,
-      legacyTurnCredential: undefined,
     });
     expect(calls).toBe(1);
     expect(first).toEqual([{ urls: 'stun:stun.l.google.com:19302' }]);
@@ -413,8 +403,6 @@ describe('client ICE servers fetching and fallback', () => {
     await getIceServers({
       serverUrl: 'http://localhost:3001',
       fetchImpl: mockFetch,
-      legacyTurnUsername: undefined,
-      legacyTurnCredential: undefined,
     });
     expect(calls).toBe(2);
   });
@@ -598,8 +586,8 @@ describe('native WebRTC peer wrapper', () => {
     duplicateChannel.simulateClose();
     expect(isPeerConnected()).toBe(true);
 
-    expect(sendPeerMessage({ type: 'new-round' })).toBe(true);
-    expect(remoteChannel.sent).toEqual([JSON.stringify({ type: 'new-round' })]);
+    expect(sendPeerMessage({ type: 'round-ready', round: 1 })).toBe(true);
+    expect(remoteChannel.sent).toEqual([JSON.stringify({ type: 'round-ready', round: 1 })]);
 
     remoteChannel.simulateMessage(JSON.stringify({ type: 'resync-request' }));
     expect(received).toEqual([{ type: 'resync-request' }]);
@@ -646,6 +634,7 @@ describe('native WebRTC peer wrapper', () => {
     expect(received).toEqual([]);
 
     // Valid complete messages pass validation and reach messageHandler
+    expect(isPeerMessage({ type: 'new-round', seq: 2 })).toBe(false);
     const validState = createInitialState('peer-msg-test', 0);
     expect(isPeerMessage({ type: 'game-state', state: validState })).toBe(true);
     expect(isPeerMessage({ type: 'round-ready', round: 1 })).toBe(true);
@@ -692,7 +681,7 @@ describe('native WebRTC peer wrapper', () => {
     expect(isPeerMessage({ type: 'rematch-start', seed: '', dealer: 0 })).toBe(false);
     expect(isPeerMessage({ type: 'rematch-start', seed: 'abc', dealer: 2 })).toBe(false);
     ch.simulateMessage(JSON.stringify({ type: 'game-state', state: validState }));
-    ch.simulateMessage(JSON.stringify({ type: 'new-round', seq: 2 }));
+    ch.simulateMessage(JSON.stringify({ type: 'round-ready', round: 2 }));
     ch.simulateMessage(
       JSON.stringify({ type: 'game-action', action: { type: 'bid-take' }, seq: 1 }),
     );
@@ -704,7 +693,7 @@ describe('native WebRTC peer wrapper', () => {
     );
     expect(received).toHaveLength(5);
     expect(received[0]).toEqual({ type: 'game-state', state: validState });
-    expect(received[1]).toEqual({ type: 'new-round', seq: 2 });
+    expect(received[1]).toEqual({ type: 'round-ready', round: 2 });
     expect(received[2]).toEqual({
       type: 'game-action',
       action: { type: 'bid-take' },
@@ -749,7 +738,7 @@ describe('native WebRTC peer wrapper', () => {
 
     // Stale events on first connection must NOT clobber the second connection
     firstChannel.simulateClose();
-    firstChannel.simulateMessage(JSON.stringify({ type: 'new-round' }));
+    firstChannel.simulateMessage(JSON.stringify({ type: 'round-ready', round: 1 }));
     firstPc.simulateIceState('failed');
 
     expect(isPeerConnected()).toBe(true);
@@ -760,7 +749,7 @@ describe('native WebRTC peer wrapper', () => {
     expect(mockSocket.listenerCount('signal')).toBe(0);
     expect(secondPc.close).toHaveBeenCalled();
     expect(isPeerConnected()).toBe(false);
-    expect(sendPeerMessage({ type: 'new-round' })).toBe(false);
+    expect(sendPeerMessage({ type: 'round-ready', round: 1 })).toBe(false);
   });
 
   it('times out stuck ICE setup and emits disconnected', async () => {

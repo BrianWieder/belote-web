@@ -16,13 +16,14 @@ import {
   isValidGameState,
   isValidResumableGameState,
   loadSavedBotGame,
-  matchesBotSaveRevision,
+  loadSavedGame,
+  matchesSaveRevision,
   normalizeGameState,
   sanitizeMatchOptions,
   saveBotGame,
   saveHostGame,
-  type BotSaveResult,
-  type BotSaveRevision,
+  type SaveResult,
+  type SaveRevision,
   type SavedBotGameSnapshot,
 } from './savedGame';
 import { loadPlayerName, sanitizePlayerName, savePlayerName } from './playerName';
@@ -43,17 +44,35 @@ export interface ActiveReaction {
   expiresAt: number;
 }
 
-function persistIfHost(
-  gameState: GameState,
-  isHost: boolean,
-  localPlayer: PlayerID,
-  gameMode: GameMode,
-): boolean {
-  if (gameMode === 'bot') return false;
-  if (isHost && localPlayer === 0) {
-    return saveHostGame(gameState);
-  }
-  return false;
+// Serialize writes in this tab, then compare the last successful revision
+// under a Web Lock across tabs. A conflict stops this session from saving,
+// including its final deletion and any rematch.
+interface HostSaveProgress {
+  expected: SaveRevision | 'empty';
+  status: SaveResult | null;
+}
+
+let pendingHostSave: Promise<HostSaveProgress> | null = null;
+
+function persistIfHost(state: GameState): SaveResult | null {
+  const { isHost, localPlayer, gameMode, hostSaveStatus } = useGameStore.getState();
+  if (!isHost || localPlayer !== 0 || gameMode === 'bot') return null;
+  const previous = pendingHostSave ?? Promise.resolve<HostSaveProgress>({ expected: 'empty', status: null });
+  const save = previous.then(async (prior): Promise<HostSaveProgress> => {
+    if (prior.status === 'conflict') return prior;
+    const status = await saveHostGame(state, prior.expected);
+    const expected = status === 'saved'
+      ? (state.phase === 'game-over' ? 'empty' : state)
+      : prior.expected;
+    return { status, expected };
+  });
+  pendingHostSave = save;
+  void save.then(({ status }) => {
+    if (pendingHostSave === save && useGameStore.getState().gameState === state) {
+      useGameStore.setState({ hostSaveStatus: status });
+    }
+  });
+  return hostSaveStatus === 'saved' ? null : hostSaveStatus;
 }
 
 function generateMatchSeed(): string {
@@ -84,12 +103,12 @@ interface GameStore {
   localPlayer: PlayerID;
   gameMode: GameMode;
   botDifficulty: BotDifficulty;
-  botSaveStatus: BotSaveResult | null;
+  botSaveStatus: SaveResult | null;
 
   // Game state
   gameState: GameState | null;
   pendingResumeState: GameState | null;
-  hostGameSaved: boolean;
+  hostSaveStatus: SaveResult | null;
   roundReady: [boolean, boolean];
   rematchReady: [boolean, boolean];
   pendingRematchStart: {
@@ -120,6 +139,8 @@ interface GameStore {
   setIsHost: (isHost: boolean) => void;
   setLocalPlayer: (player: PlayerID) => void;
   setPendingResumeState: (state: GameState | null) => void;
+  prepareHostSave: (expected: SaveRevision | 'empty') => void;
+  checkHostSave: () => void;
   setBotDifficulty: (difficulty: BotDifficulty) => void;
   setMatchOptions: (partial: Partial<MatchOptions>) => void;
   setLocalPlayerName: (name: string) => void;
@@ -132,7 +153,7 @@ interface GameStore {
   toggleTwoTapPlay: () => void;
   setSelectedCardKey: (key: string | null) => void;
 
-  startBotGame: (difficulty?: BotDifficulty, dealer?: PlayerID, expectedSave?: BotSaveRevision | 'empty') => void;
+  startBotGame: (difficulty?: BotDifficulty, dealer?: PlayerID, expectedSave?: SaveRevision | 'empty') => void;
   resumeBotGame: (snapshot: SavedBotGameSnapshot) => boolean;
   performBotAction: (action: GameAction) => void;
   initGame: (seed: string, dealer: PlayerID, options?: Partial<MatchOptions>) => void;
@@ -143,7 +164,6 @@ interface GameStore {
   nextRound: () => void;
   markRoundReady: () => void;
   receiveRoundReady: (round: number) => void;
-  receiveNextRound: (seq?: number) => void;
   requestRematch: () => void;
   receiveRematchReady: () => void;
   receiveRematchStart: (seed: string, dealer: PlayerID, options?: Partial<MatchOptions>) => void;
@@ -169,7 +189,7 @@ function botGameSession(gameState: GameState, botDifficulty: BotDifficulty, play
     localPlayer: 0,
     gameState,
     pendingResumeState: null,
-    hostGameSaved: false,
+    hostSaveStatus: null,
     roundReady: [false, false],
     rematchReady: [false, false],
     pendingRematchStart: null,
@@ -182,8 +202,8 @@ function botGameSession(gameState: GameState, botDifficulty: BotDifficulty, play
 }
 
 interface BotSaveProgress {
-  status: BotSaveResult;
-  lastSaved: BotSaveRevision | null;
+  status: SaveResult;
+  lastSaved: SaveRevision | null;
 }
 
 let pendingBotSave: Promise<BotSaveProgress> | null = null;
@@ -223,7 +243,7 @@ export const useGameStore = create<GameStore>((set, get) => ({
   botSaveStatus: null,
   gameState: null,
   pendingResumeState: null,
-  hostGameSaved: false,
+  hostSaveStatus: null,
   roundReady: [false, false],
   rematchReady: [false, false],
   pendingRematchStart: null,
@@ -239,6 +259,8 @@ export const useGameStore = create<GameStore>((set, get) => ({
   setConnectionStatus: (status) => set({ connectionStatus: status }),
   setConnectionError: (err) => set({ connectionError: err }),
   resetConnection: () => {
+    pendingHostSave = null;
+    setGameContext(null, 0);
     const localName = sanitizePlayerName(get().localPlayerName) || null;
     set({
       connectionStatus: 'disconnected',
@@ -251,7 +273,7 @@ export const useGameStore = create<GameStore>((set, get) => ({
       botSaveStatus: null,
       gameState: null,
       pendingResumeState: null,
-      hostGameSaved: false,
+      hostSaveStatus: null,
       roundReady: [false, false],
       rematchReady: [false, false],
       pendingRematchStart: null,
@@ -274,6 +296,17 @@ export const useGameStore = create<GameStore>((set, get) => ({
     set({ localPlayer: player, playerNames: nextNames });
   },
   setPendingResumeState: (state) => set({ pendingResumeState: state }),
+  prepareHostSave: (expected) => {
+    pendingHostSave = Promise.resolve({ expected, status: null });
+  },
+  checkHostSave: () => {
+    const { hostSaveStatus, gameState, isHost } = get();
+    if (!isHost || !gameState || gameState.phase === 'game-over' || hostSaveStatus !== 'saved') return;
+    if (!matchesSaveRevision(loadSavedGame()?.gameState, gameState)) {
+      pendingHostSave = Promise.resolve({ expected: gameState, status: 'conflict' });
+      set({ hostSaveStatus: 'conflict' });
+    }
+  },
   setBotDifficulty: (difficulty) => set({ botDifficulty: difficulty }),
   setMatchOptions: (partial) =>
     set((state) => ({
@@ -400,7 +433,7 @@ export const useGameStore = create<GameStore>((set, get) => ({
 
   resumeBotGame: (snapshot) => {
     const saved = loadSavedBotGame();
-    if (!saved || !matchesBotSaveRevision(saved.gameState, snapshot.gameState)) return false;
+    if (!saved || !matchesSaveRevision(saved.gameState, snapshot.gameState)) return false;
     const { gameState: state, difficulty } = saved;
     pendingBotSave = Promise.resolve({ status: 'saved', lastSaved: state });
     set({ ...botGameSession(state, difficulty, get().localPlayerName), botSaveStatus: 'saved' });
@@ -426,7 +459,7 @@ export const useGameStore = create<GameStore>((set, get) => ({
   },
 
   initGame: (seed, dealer, options) => {
-    const { isHost, localPlayer, gameMode, localPlayerName, playerNames } = get();
+    const { localPlayer, gameMode, localPlayerName, playerNames } = get();
     if (gameMode === 'bot') return;
     const resolvedOptions =
       options !== undefined
@@ -435,12 +468,11 @@ export const useGameStore = create<GameStore>((set, get) => ({
     const state = createInitialState(seed, dealer, resolvedOptions);
     const nextNames: [string | null, string | null] = [...playerNames];
     nextNames[localPlayer] = sanitizePlayerName(localPlayerName) || null;
-    const saved = persistIfHost(state, isHost, localPlayer, 'p2p');
     set({
       gameMode: 'p2p',
       gameState: state,
       pendingResumeState: null,
-      hostGameSaved: saved,
+      hostSaveStatus: persistIfHost(state),
       roundReady: [false, false],
       rematchReady: [false, false],
       pendingRematchStart: null,
@@ -449,21 +481,21 @@ export const useGameStore = create<GameStore>((set, get) => ({
       selectedCardKey: null,
     });
     setGameContext(state, localPlayer, 'p2p');
-    addGameBreadcrumb(`Game initialized (seed: ${seed}, dealer: ${dealer})`);
+    addGameBreadcrumb(`Game initialized (dealer: ${dealer})`);
   },
 
   hydrateGame: (state) => {
-    const { isHost, localPlayer, gameMode, localPlayerName, playerNames } = get();
-    if (gameMode === 'bot') return;
+    const { localPlayer, gameMode, localPlayerName, playerNames } = get();
+    if (gameMode === 'bot' || !isValidResumableGameState(state)) return;
     const normalized = normalizeGameState(state);
+    if (get().isHost) get().prepareHostSave(normalized);
     const nextNames: [string | null, string | null] = [...playerNames];
     nextNames[localPlayer] = sanitizePlayerName(localPlayerName) || null;
-    const saved = persistIfHost(normalized, isHost, localPlayer, 'p2p');
     set({
       gameMode: 'p2p',
       gameState: normalized,
       pendingResumeState: null,
-      hostGameSaved: saved,
+      hostSaveStatus: persistIfHost(normalized),
       roundReady: [false, false],
       rematchReady: [false, false],
       pendingRematchStart: null,
@@ -472,19 +504,18 @@ export const useGameStore = create<GameStore>((set, get) => ({
       selectedCardKey: null,
     });
     setGameContext(normalized, localPlayer, 'p2p');
-    addGameBreadcrumb(`Game resumed (seed: ${normalized.seed}, seq: ${normalized.sequenceNumber})`);
+    addGameBreadcrumb(`Game resumed (seq: ${normalized.sequenceNumber})`);
   },
 
   receiveResumeGame: (state) => {
     const { gameState, isHost, gameMode } = get();
     // Only a joining guest with no active game should accept a resumed match snapshot.
     if (gameMode === 'bot' || gameState || isHost) return;
-    if (!isValidResumableGameState(state)) return;
-    get().hydrateGame(normalizeGameState(state));
+    get().hydrateGame(state);
   },
 
   performAction: (action) => {
-    const { gameState, connectionStatus, isHost, localPlayer, gameMode, botDifficulty } = get();
+    const { gameState, connectionStatus, localPlayer, gameMode, botDifficulty } = get();
     if (!gameState) return;
     if (gameMode !== 'bot' && connectionStatus !== 'connected') return;
 
@@ -509,14 +540,13 @@ export const useGameStore = create<GameStore>((set, get) => ({
       return;
     }
 
-    const saved = persistIfHost(next, isHost, localPlayer, gameMode);
-    set({ gameState: next, hostGameSaved: saved, selectedCardKey: null });
+    set({ gameState: next, hostSaveStatus: persistIfHost(next), selectedCardKey: null });
     setGameContext(next, localPlayer, gameMode);
     addGameBreadcrumb(`Local action: ${action.type}`, 'info', action);
   },
 
   receiveAction: (action, seq) => {
-    const { gameState, isHost, localPlayer, gameMode } = get();
+    const { gameState, localPlayer, gameMode } = get();
     if (!gameState || gameMode === 'bot') return;
 
     const expectedSeq = gameState.sequenceNumber + 1;
@@ -534,10 +564,9 @@ export const useGameStore = create<GameStore>((set, get) => ({
     const next = applyAction(gameState, remotePlayer, action);
     if (next.sequenceNumber === gameState.sequenceNumber) return; // action was rejected
 
-    const saved = persistIfHost(next, isHost, localPlayer, gameMode);
     set((prev) => ({
       gameState: next,
-      hostGameSaved: saved,
+      hostSaveStatus: persistIfHost(next),
       selectedCardKey: null,
       // Receiving a valid remote action on the rematch seed proves the guest received rematch-start.
       pendingRematchStart:
@@ -619,43 +648,31 @@ export const useGameStore = create<GameStore>((set, get) => ({
       }
       return;
     }
-    // Never revert an already-advanced round back to round-over at the same sequence number.
-    if (
-      normalized.phase === 'round-over' &&
-      gameState.phase !== 'round-over' &&
-      normalized.sequenceNumber === gameState.sequenceNumber
-    ) {
+    // A peer can recover a missed action only by advancing our revision.
+    // Equal revisions may re-advertise readiness, never replace cards/scores.
+    if (normalized.sequenceNumber === gameState.sequenceNumber) {
+      if (confirmedRematch) set({ pendingRematchStart: null });
+      if (gameState.phase === 'round-over' && normalized.phase === 'round-over' &&
+          normalized.roundScores.length === gameState.roundScores.length && roundReady[localPlayer]) {
+        sendPeerMessage({ type: 'round-ready', round: gameState.roundScores.length });
+      }
       return;
     }
 
-    const saved = persistIfHost(normalized, isHost, localPlayer, gameMode);
-    const keepRoundReady =
-      gameState.phase === 'round-over' &&
-      normalized.phase === 'round-over' &&
-      normalized.sequenceNumber === gameState.sequenceNumber &&
-      normalized.roundScores.length === gameState.roundScores.length;
-    const nextRoundReady: [boolean, boolean] = keepRoundReady ? roundReady : [false, false];
-
     set({
       gameState: normalized,
-      hostGameSaved: saved,
+      hostSaveStatus: persistIfHost(normalized),
       selectedCardKey: null,
-      roundReady: nextRoundReady,
+      roundReady: [false, false],
       rematchReady: [false, false],
       pendingRematchStart: confirmedRematch ? null : pendingRematchStart,
     });
     setGameContext(normalized, localPlayer, gameMode);
     addGameBreadcrumb('Received full state resync');
-
-    // Re-advertise local round readiness after a same-round resync so both peers
-    // reconcile if an earlier round-ready message was dropped across a disconnect.
-    if (normalized.phase === 'round-over' && nextRoundReady[localPlayer]) {
-      sendPeerMessage({ type: 'round-ready', round: normalized.roundScores.length });
-    }
   },
 
   nextRound: () => {
-    const { gameState, connectionStatus, isHost, localPlayer, roundReady, gameMode, botDifficulty } = get();
+    const { gameState, connectionStatus, localPlayer, roundReady, gameMode, botDifficulty } = get();
     if (!gameState || gameState.phase !== 'round-over') return;
 
     if (gameMode === 'bot') {
@@ -684,10 +701,9 @@ export const useGameStore = create<GameStore>((set, get) => ({
 
     if (nextReady[0] && nextReady[1]) {
       const next = startNewRound(gameState);
-      const saved = persistIfHost(next, isHost, localPlayer, gameMode);
       set({
         gameState: next,
-        hostGameSaved: saved,
+        hostSaveStatus: persistIfHost(next),
         roundReady: [false, false],
         selectedCardKey: null,
       });
@@ -703,7 +719,7 @@ export const useGameStore = create<GameStore>((set, get) => ({
   },
 
   receiveRoundReady: (round) => {
-    const { gameState, isHost, localPlayer, roundReady, gameMode } = get();
+    const { gameState, localPlayer, roundReady, gameMode } = get();
     if (!gameState || gameMode === 'bot' || gameState.phase !== 'round-over') return;
     if (round !== gameState.roundScores.length) return;
 
@@ -715,10 +731,9 @@ export const useGameStore = create<GameStore>((set, get) => ({
 
     if (nextReady[0] && nextReady[1]) {
       const next = startNewRound(gameState);
-      const saved = persistIfHost(next, isHost, localPlayer, gameMode);
       set({
         gameState: next,
-        hostGameSaved: saved,
+        hostSaveStatus: persistIfHost(next),
         roundReady: [false, false],
         selectedCardKey: null,
       });
@@ -727,42 +742,6 @@ export const useGameStore = create<GameStore>((set, get) => ({
     } else {
       set({ roundReady: nextReady });
     }
-  },
-
-  receiveNextRound: (seq) => {
-    const { gameState, isHost, localPlayer, gameMode } = get();
-    if (!gameState || gameMode === 'bot' || gameState.phase === 'game-over') return;
-
-    if (gameState.phase !== 'round-over') {
-      if (seq !== undefined && seq > gameState.sequenceNumber) {
-        addGameBreadcrumb(
-          `New-round received in phase ${gameState.phase} (got seq ${seq}, local seq ${gameState.sequenceNumber}) — requesting resync`,
-          'warning',
-        );
-        sendPeerMessage({ type: 'resync-request' });
-      }
-      return;
-    }
-
-    const expectedSeq = gameState.sequenceNumber + 1;
-    if (seq !== undefined && seq !== expectedSeq) {
-      addGameBreadcrumb(
-        `New-round sequence mismatch (got ${seq}, expected ${expectedSeq}) — requesting resync`,
-        'warning',
-      );
-      sendPeerMessage({ type: 'resync-request' });
-      return;
-    }
-
-    const next = startNewRound(gameState);
-    const saved = persistIfHost(next, isHost, localPlayer, gameMode);
-    set({
-      gameState: next,
-      hostGameSaved: saved,
-      roundReady: [false, false],
-      selectedCardKey: null,
-    });
-    setGameContext(next, localPlayer, gameMode);
   },
 
   requestRematch: () => {

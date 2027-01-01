@@ -65,7 +65,6 @@ const mocks = vi.hoisted(() => {
       peerConnected = false;
     }),
     sendPeerMessage: vi.fn(() => true),
-    getIceServers: vi.fn(async () => []),
     canRestartIce: vi.fn(() => false),
     restartIce: vi.fn(async () => false),
     connectSignaling: vi.fn(async () => {
@@ -124,7 +123,6 @@ vi.mock('../../networking/peer', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../../networking/peer')>();
   return {
     createPeer: mocks.createPeer,
-    getIceServers: mocks.getIceServers,
     isSignalPayload: actual.isSignalPayload,
     setMessageHandler: mocks.setMessageHandler,
     setStatusHandler: mocks.setStatusHandler,
@@ -173,6 +171,59 @@ describe('usePeer guest initial setup confirmation', () => {
       cleanups.pop()?.();
     }
     useGameStore.getState().resetConnection();
+  });
+
+  it('closes only the matching expired lobby and clears its invite', async () => {
+    const api = usePeer();
+    await api.hostGame();
+    mocks.mockSocket.trigger('lobby-expired', { roomCode: 'OLD1' });
+    expect(useGameStore.getState().roomCode).toBe('ABCD');
+    mocks.mockSocket.trigger('lobby-expired', { roomCode: 'ABCD' });
+    expect(useGameStore.getState()).toMatchObject({
+      roomCode: null, reconnectToken: null, connectionStatus: 'disconnected',
+      connectionError: expect.stringMatching(/expired/),
+    });
+  });
+
+  it('retires an unused invite on signaling disconnect but keeps an opening awaiting its ACK', async () => {
+    const api = usePeer();
+    await api.hostGame();
+    mocks.mockSocket.trigger('disconnect');
+    expect(useGameStore.getState()).toMatchObject({
+      roomCode: null, connectionStatus: 'disconnected', connectionError: expect.stringMatching(/closed/),
+    });
+
+    await api.hostGame();
+    mocks.peerConnected = true;
+    mocks.emitStatus('connected');
+    mocks.mockSocket.trigger('disconnect');
+    await flushMicrotasks();
+    expect(useGameStore.getState().gameState).not.toBeNull();
+    expect(mocks.leaveRoom).toHaveBeenCalledTimes(1);
+  });
+
+  it('never sends a stale host save discarded before the guest connected', async () => {
+    const api = usePeer();
+    await api.resumeGame(createInitialState('discarded', 0));
+    mocks.peerConnected = true;
+    mocks.emitStatus('connected');
+    await flushMicrotasks();
+    expect(mocks.sendPeerMessage).not.toHaveBeenCalled();
+    expect(useGameStore.getState().connectionError).toMatch(/saved match changed/);
+    expect(useGameStore.getState().pendingResumeState).toBeNull();
+  });
+
+  it('retires a late host creation without resurrecting a cancelled table', async () => {
+    const api = usePeer();
+    let complete!: (room: { code: string; reconnectToken: string }) => void;
+    mocks.createRoom.mockReturnValueOnce(new Promise(resolve => { complete = resolve; }));
+    const hosting = api.hostGame();
+    await flushMicrotasks();
+    api.cancelConnection();
+    complete({ code: 'LATE', reconnectToken: 'tok' });
+    await hosting;
+    expect(mocks.leaveRoom).toHaveBeenLastCalledWith({ code: 'LATE', role: 'host', token: 'tok' });
+    expect(useGameStore.getState().roomCode).toBeNull();
   });
 
   it('aborts guest match start if signaling drops before server commits and reconcile rejects', async () => {
@@ -329,7 +380,7 @@ describe('usePeer guest initial setup confirmation', () => {
       expect(mocks.rejoinRoom).not.toHaveBeenCalled();
       expect(mocks.joinRoom).toHaveBeenCalledTimes(2);
       expect(mocks.createPeer).toHaveBeenCalledTimes(2);
-      expect(mocks.createPeer).toHaveBeenLastCalledWith(false, 'ABCD', { negotiationId: 0 });
+      expect(mocks.createPeer).toHaveBeenLastCalledWith(false, 'ABCD', { reconnectToken: 'tok-guest', negotiationId: 0 });
       expect(useGameStore.getState().connectionError).toBeNull();
     } finally {
       mocks.rejoinRoom.mockReset();
@@ -363,7 +414,7 @@ describe('usePeer guest initial setup confirmation', () => {
       expect(mocks.rejoinRoom).toHaveBeenLastCalledWith(
         'ABCD', 'guest', 'tok-guest', 8_000, { retry: false },
       );
-      expect(mocks.createPeer).toHaveBeenLastCalledWith(false, 'ABCD', { negotiationId: 1 });
+      expect(mocks.createPeer).toHaveBeenLastCalledWith(false, 'ABCD', { reconnectToken: 'tok-guest', negotiationId: 1 });
     } finally {
       vi.useRealTimers();
     }
@@ -422,6 +473,7 @@ describe('usePeer guest initial setup confirmation', () => {
     const state = useGameStore.getState();
     expect(state.gameState?.sequenceNumber).toBe(1);
     expect(mocks.createPeer).toHaveBeenCalledWith(false, 'ROOMB', {
+      reconnectToken: 'tok-guest',
       negotiationId: 3,
       initialSignals: [earlyOffer],
     });
@@ -516,6 +568,7 @@ describe('usePeer guest initial setup confirmation', () => {
 
     expect(useGameStore.getState().gameState).not.toBeNull();
     expect(mocks.createPeer).toHaveBeenCalledWith(false, 'ABCD', {
+      reconnectToken: 'tok-guest',
       negotiationId: 1,
       initialSignals: [earlyOfferNeg1],
     });
@@ -547,6 +600,7 @@ describe('usePeer guest initial setup confirmation', () => {
     await flushMicrotasks();
 
     expect(mocks.createPeer).toHaveBeenCalledWith(false, 'ABCD', {
+      reconnectToken: 'tok-guest',
       negotiationId: 2,
       initialSignals: [earlyOfferNeg2],
     });
@@ -599,7 +653,7 @@ describe('usePeer guest initial setup confirmation', () => {
         expect.any(Number),
         { retry: true, failedNegotiationId: 0 },
       );
-      expect(mocks.createPeer).toHaveBeenCalledWith(false, 'ABCD', { negotiationId: 1 });
+      expect(mocks.createPeer).toHaveBeenCalledWith(false, 'ABCD', { reconnectToken: 'tok-guest', negotiationId: 1 });
     } finally {
       vi.useRealTimers();
     }
@@ -643,7 +697,7 @@ describe('usePeer guest initial setup confirmation', () => {
     await flushMicrotasks();
 
     expect(mocks.rejoinRoom).toHaveBeenCalledTimes(2);
-    expect(mocks.createPeer).toHaveBeenCalledWith(false, 'ABCD', { negotiationId: 1 });
+    expect(mocks.createPeer).toHaveBeenCalledWith(false, 'ABCD', { reconnectToken: 'tok-guest', negotiationId: 1 });
   });
 
   it('caps the guest confirmation queue and triggers a full-state resync on overflow', async () => {
@@ -703,7 +757,7 @@ describe('usePeer guest initial setup confirmation', () => {
 
       // A newer negotiation (#2) starts via peer-reconnected while the old rejoin is still pending
       mocks.mockSocket.trigger('peer-reconnected', { role: 'host', negotiationId: 2 });
-      expect(mocks.createPeer).toHaveBeenCalledWith(false, 'ABCD', { negotiationId: 2 });
+      expect(mocks.createPeer).toHaveBeenCalledWith(false, 'ABCD', { reconnectToken: 'tok-guest', negotiationId: 2 });
 
       // Old rejoin later rejects -> must NOT schedule a retry that replaces negotiation #2
       rejectOldRejoin(new Error('Rejoining room timed out'));
@@ -762,7 +816,7 @@ describe('usePeer guest initial setup confirmation', () => {
       await flushMicrotasks();
 
       expect(mocks.rejoinRoom).toHaveBeenCalledTimes(2);
-      expect(mocks.createPeer).toHaveBeenCalledWith(true, 'ABCD', { negotiationId: 1 });
+      expect(mocks.createPeer).toHaveBeenCalledWith(true, 'ABCD', { reconnectToken: 'tok-host', negotiationId: 1 });
     } finally {
       vi.unstubAllGlobals();
       vi.useRealTimers();
@@ -824,6 +878,7 @@ describe('usePeer guest initial setup confirmation', () => {
     await flushMicrotasks();
 
     expect(mocks.createPeer).toHaveBeenCalledWith(false, 'ABCD', {
+      reconnectToken: 'tok-guest',
       negotiationId: 1,
       initialSignals: [offerNeg1],
     });
@@ -885,7 +940,7 @@ describe('usePeer guest initial setup confirmation', () => {
       await flushMicrotasks();
 
       expect(mocks.rejoinRoom).toHaveBeenCalledTimes(2);
-      expect(mocks.createPeer).toHaveBeenCalledWith(false, 'ABCD', { negotiationId: 1 });
+      expect(mocks.createPeer).toHaveBeenCalledWith(false, 'ABCD', { reconnectToken: 'tok-guest', negotiationId: 1 });
     } finally {
       vi.useRealTimers();
     }
@@ -928,6 +983,7 @@ describe('usePeer guest initial setup confirmation', () => {
     await flushMicrotasks();
 
     expect(mocks.createPeer).toHaveBeenCalledWith(false, 'ABCD', {
+      reconnectToken: 'tok-guest',
       negotiationId: 1,
       initialSignals: [normalOffer],
     });
@@ -1007,7 +1063,7 @@ describe('usePeer guest initial setup confirmation', () => {
     mocks.mockSocket.trigger('connect');
     await flushMicrotasks();
 
-    expect(mocks.createPeer).toHaveBeenCalledWith(false, 'ABCD', { negotiationId: 2 });
+    expect(mocks.createPeer).toHaveBeenCalledWith(false, 'ABCD', { reconnectToken: 'tok-guest', negotiationId: 2 });
   });
 
   it('forwards retry flag and failedNegotiationId when signaling reconnect advances a scheduled retry', async () => {
@@ -1042,7 +1098,7 @@ describe('usePeer guest initial setup confirmation', () => {
       mocks.peerConnected = false;
       mocks.emitStatus('disconnected');
       await flushMicrotasks();
-      expect(mocks.createPeer).toHaveBeenCalledWith(false, 'ABCD', { negotiationId: 1 });
+      expect(mocks.createPeer).toHaveBeenCalledWith(false, 'ABCD', { reconnectToken: 'tok-guest', negotiationId: 1 });
 
       // Negotiation 1 fails -> arms scheduled retry with retry: true, failedNegotiationId: 1
       mocks.emitStatus('disconnected');
@@ -1058,7 +1114,7 @@ describe('usePeer guest initial setup confirmation', () => {
         expect.any(Number),
         { retry: true, failedNegotiationId: 1 },
       );
-      expect(mocks.createPeer).toHaveBeenCalledWith(false, 'ABCD', { negotiationId: 2 });
+      expect(mocks.createPeer).toHaveBeenCalledWith(false, 'ABCD', { reconnectToken: 'tok-guest', negotiationId: 2 });
     } finally {
       vi.useRealTimers();
     }
@@ -1092,7 +1148,7 @@ describe('usePeer guest initial setup confirmation', () => {
       vi.setSystemTime(Date.now() + 30_000);
       mocks.mockSocket.trigger('peer-reconnected', { role: 'host', negotiationId: 4 });
       await flushMicrotasks();
-      expect(mocks.createPeer).toHaveBeenCalledWith(false, 'ABCD', { negotiationId: 4 });
+      expect(mocks.createPeer).toHaveBeenCalledWith(false, 'ABCD', { reconnectToken: 'tok-guest', negotiationId: 4 });
       mocks.createPeer.mockClear();
 
       // Simulate monotonic clock advancing past the 18s deadline before the pending timeout callback fires
@@ -1272,7 +1328,7 @@ describe('usePeer guest initial setup confirmation', () => {
         negotiationId: 1,
       });
       await flushMicrotasks();
-      expect(mocks.createPeer).toHaveBeenCalledWith(false, 'ABCD', { negotiationId: 1 });
+      expect(mocks.createPeer).toHaveBeenCalledWith(false, 'ABCD', { reconnectToken: 'tok-guest', negotiationId: 1 });
 
       // Signaling reconnects before the old 1s timer fires -> must still rebind the new socket
       // via rejoinRoom with retry: false and NO stale failedNegotiationId from negotiation 0
@@ -1474,6 +1530,7 @@ describe('usePeer guest initial setup confirmation', () => {
       expect(useGameStore.getState().gameState?.sequenceNumber).toBe(1);
       expect(useGameStore.getState().connectionStatus).toBe('reconnecting');
       expect(mocks.createPeer).toHaveBeenCalledWith(false, 'ABCD', {
+        reconnectToken: 'tok-guest',
         negotiationId: 2,
         initialSignals: [earlyOffer],
       });
@@ -1528,7 +1585,7 @@ describe('usePeer guest initial setup confirmation', () => {
       expect(mocks.joinRoom).toHaveBeenCalledWith('ABCD', undefined, expect.any(Function));
       expect(useGameStore.getState().gameState).toBeNull();
       expect(useGameStore.getState().connectionStatus).toBe('connecting');
-      expect(mocks.createPeer).toHaveBeenCalledWith(false, 'ABCD', { negotiationId: 0 });
+      expect(mocks.createPeer).toHaveBeenCalledWith(false, 'ABCD', { reconnectToken: 'tok-guest', negotiationId: 0 });
     } finally {
       vi.useRealTimers();
     }
@@ -1593,6 +1650,7 @@ describe('usePeer guest initial setup confirmation', () => {
       expect(useGameStore.getState().gameState).not.toBeNull();
       expect(useGameStore.getState().connectionStatus).toBe('reconnecting');
       expect(mocks.createPeer).toHaveBeenCalledWith(false, 'ABCD', {
+        reconnectToken: 'tok-guest',
         negotiationId: 3,
         initialSignals: [offerNeg3],
       });
@@ -1622,7 +1680,7 @@ describe('usePeer guest initial setup confirmation', () => {
 
       expect(useGameStore.getState().gameState).toBeNull();
       expect(useGameStore.getState().connectionStatus).toBe('in-lobby');
-      expect(mocks.createPeer).toHaveBeenCalledWith(true, 'ABCD', { negotiationId: 0 });
+      expect(mocks.createPeer).toHaveBeenCalledWith(true, 'ABCD', { reconnectToken: 'tok-host', negotiationId: 0 });
     } finally {
       vi.unstubAllGlobals();
     }
@@ -1784,6 +1842,7 @@ describe('usePeer guest initial setup confirmation', () => {
 
     expect(capturedIsCurrent?.()).toBe(true);
     expect(mocks.createPeer).toHaveBeenCalledWith(false, 'ABCD', {
+      reconnectToken: 'tok-neg0',
       negotiationId: 0,
       initialSignals: [earlyNeg0Offer],
     });
@@ -1836,6 +1895,7 @@ describe('usePeer guest initial setup confirmation', () => {
     expect(useGameStore.getState().roomCode).toBe('ROOMB');
     expect(useGameStore.getState().connectionStatus).toBe('connecting');
     expect(mocks.createPeer).toHaveBeenCalledWith(false, 'ROOMB', {
+      reconnectToken: 'tok-b',
       negotiationId: 0,
       initialSignals: [roomBOffer],
     });

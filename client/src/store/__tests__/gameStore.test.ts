@@ -6,7 +6,7 @@ vi.mock('../../networking/peer', () => ({
 
 import { useGameStore } from '../gameStore';
 import { sendPeerMessage } from '../../networking/peer';
-import { createInitialState } from '../../game/engine';
+import { applyAction, createInitialState, startNewRound } from '../../game/engine';
 import { getPlayableCards } from '../../game/validation';
 import { cardToString, DEFAULT_MATCH_OPTIONS } from '../../game/types';
 import { REACTION_COOLDOWN_MS } from '../../game/reactions';
@@ -15,6 +15,26 @@ import type { GameState, PlayerID, RoundScore } from '../../game/types';
 import type { Mock } from 'vitest';
 
 const mockedSend = sendPeerMessage as Mock;
+
+function playRound(deal: GameState) {
+  let game = applyAction(deal, deal.currentPlayer, { type: 'bid-take' });
+  for (let i = 0; i < 32; i++) {
+    const next = applyAction(game, game.currentPlayer, {
+      type: 'play-card', card: cardToString(getPlayableCards(game)[0]),
+    });
+    if (i === 31) return { finished: next, beforeLastCard: game };
+    game = next;
+  }
+  throw new Error('Round did not finish');
+}
+
+function playMatch(seed: string) {
+  let { finished } = playRound(createInitialState(seed, 0));
+  while (finished.phase === 'round-over') {
+    finished = playRound(startNewRound(finished)).finished;
+  }
+  return finished;
+}
 
 function makeRoundScore(): RoundScore {
   return {
@@ -57,10 +77,11 @@ function makeGameOverState(
 
 describe('gameStore', () => {
   beforeEach(() => {
+    useGameStore.getState().resetConnection();
     useGameStore.setState({
       gameState: null,
       pendingResumeState: null,
-      hostGameSaved: false,
+      hostSaveStatus: null,
       connectionStatus: 'connected',
       connectionError: null,
       roomCode: null,
@@ -145,11 +166,20 @@ describe('gameStore', () => {
   it('receiveGameState applies a full state from the same seed', () => {
     useGameStore.getState().initGame('store-test', 0);
 
-    const advanced = structuredClone(useGameStore.getState().gameState!);
-    advanced.sequenceNumber = 42;
-
+    useGameStore.setState({ isHost: true, localPlayer: 0 });
+    const advanced = applyAction(useGameStore.getState().gameState!, 1, { type: 'bid-take' });
     useGameStore.getState().receiveGameState(advanced);
-    expect(useGameStore.getState().gameState!.sequenceNumber).toBe(42);
+    expect(useGameStore.getState().gameState).toEqual(advanced);
+  });
+
+  it('ignores competing choices at the same revision', () => {
+    const opening = createInitialState('choice', 0);
+    expect(opening.trumpCard?.rank).not.toBe('J');
+    const local = applyAction(opening, 1, { type: 'bid-take' });
+    const conflicting = applyAction(opening, 1, { type: 'bid-pass' });
+    useGameStore.setState({ gameState: local });
+    useGameStore.getState().receiveGameState(conflicting);
+    expect(useGameStore.getState().gameState).toBe(local);
   });
 
   it('receiveGameState ignores states from a different seed', () => {
@@ -167,8 +197,7 @@ describe('gameStore', () => {
     useGameStore.getState().performAction({ type: 'bid-take' });
     mockedSend.mockClear();
 
-    const stale = structuredClone(useGameStore.getState().gameState!);
-    stale.sequenceNumber = 0;
+    const stale = createInitialState('store-test', 1);
 
     useGameStore.getState().receiveGameState(stale);
     expect(useGameStore.getState().gameState!.sequenceNumber).toBe(1);
@@ -295,46 +324,6 @@ describe('gameStore', () => {
     expect(useGameStore.getState().roundReady).toEqual([false, false]);
   });
 
-  it('receiveNextRound advances on matching or omitted seq and requests resync on mismatch', () => {
-    useGameStore.getState().initGame('round-test', 0);
-    const roundOver = structuredClone(useGameStore.getState().gameState!);
-    roundOver.phase = 'round-over';
-    roundOver.sequenceNumber = 33;
-
-    // Mismatched seq triggers resync instead of advancing
-    useGameStore.setState({ gameState: structuredClone(roundOver) });
-    useGameStore.getState().receiveNextRound(40);
-    expect(useGameStore.getState().gameState!.phase).toBe('round-over');
-    expect(useGameStore.getState().gameState!.sequenceNumber).toBe(33);
-    expect(mockedSend).toHaveBeenCalledWith({ type: 'resync-request' });
-
-    mockedSend.mockClear();
-
-    // Matching seq advances cleanly
-    useGameStore.getState().receiveNextRound(34);
-    expect(useGameStore.getState().gameState!.phase).toBe('bidding-round1');
-    expect(useGameStore.getState().gameState!.sequenceNumber).toBe(34);
-    expect(mockedSend).not.toHaveBeenCalled();
-
-    // Duplicate/simultaneous new-round with seq <= local is ignored without resync
-    useGameStore.getState().receiveNextRound(34);
-    expect(useGameStore.getState().gameState!.sequenceNumber).toBe(34);
-    expect(mockedSend).not.toHaveBeenCalled();
-
-    // Receiving a future new-round while still behind in another phase requests resync
-    useGameStore.getState().receiveNextRound(50);
-    expect(mockedSend).toHaveBeenCalledWith({ type: 'resync-request' });
-
-    mockedSend.mockClear();
-
-    // Omitted seq remains backwards-compatible in round-over
-    useGameStore.setState({ gameState: structuredClone(roundOver) });
-    useGameStore.getState().receiveNextRound();
-    expect(useGameStore.getState().gameState!.phase).toBe('bidding-round1');
-    expect(useGameStore.getState().gameState!.sequenceNumber).toBe(34);
-    expect(mockedSend).not.toHaveBeenCalled();
-  });
-
   it('receiveGameState rejects malformed, stale, and post-game-over snapshots', () => {
     useGameStore.getState().initGame('store-test', 0);
     const current = structuredClone(useGameStore.getState().gameState!);
@@ -357,21 +346,17 @@ describe('gameStore', () => {
     expect(useGameStore.getState().gameState!.sequenceNumber).toBe(10);
 
     // Accept valid game-over resync when local game is still active
-    const gameOver = structuredClone(current);
-    gameOver.phase = 'game-over';
-    gameOver.gameScore = [1020, 880];
-    gameOver.sequenceNumber = 35;
+    const gameOver = playMatch(current.seed);
     useGameStore.getState().receiveGameState(gameOver);
     expect(useGameStore.getState().gameState!.phase).toBe('game-over');
-    expect(useGameStore.getState().gameState!.sequenceNumber).toBe(35);
+    expect(useGameStore.getState().gameState).toEqual(gameOver);
 
     // Reject any further resync once local game is already game-over
-    const afterOver = structuredClone(gameOver);
-    afterOver.phase = 'playing';
-    afterOver.sequenceNumber = 36;
+    const afterOver = createInitialState(gameOver.seed, 0);
+    afterOver.sequenceNumber = gameOver.sequenceNumber + 1;
     useGameStore.getState().receiveGameState(afterOver);
     expect(useGameStore.getState().gameState!.phase).toBe('game-over');
-    expect(useGameStore.getState().gameState!.sequenceNumber).toBe(35);
+    expect(useGameStore.getState().gameState).toEqual(gameOver);
   });
 
   describe('mutual round-over ready check', () => {
@@ -434,7 +419,7 @@ describe('gameStore', () => {
     });
 
     it('does not revert an already-advanced round on a stale round-over snapshot and reconciles readiness on resync', () => {
-      const roundOver = makeRoundOverState('round-resync-guard', 0, 1, 33);
+      const { finished: roundOver, beforeLastCard } = playRound(createInitialState('round-resync-guard', 0));
       useGameStore.setState({ gameState: structuredClone(roundOver), isHost: true, localPlayer: 0 });
 
       // Both players ready -> host advances to round 2 (bidding-round1, seq 34, roundScores.length still 1)
@@ -480,9 +465,7 @@ describe('gameStore', () => {
       expect(mockedSend).toHaveBeenCalledWith({ type: 'round-ready', round: 1 });
 
       // Receiving an older snapshot while locally ready in round-over replies with full state + round-ready
-      const olderSnapshot = structuredClone(roundOver);
-      olderSnapshot.phase = 'playing';
-      olderSnapshot.sequenceNumber = 32;
+      const olderSnapshot = beforeLastCard;
       mockedSend.mockClear();
       useGameStore.getState().receiveGameState(olderSnapshot);
       expect(mockedSend).toHaveBeenNthCalledWith(1, { type: 'game-state', state: roundOver });
@@ -611,7 +594,7 @@ describe('gameStore', () => {
       expect(useGameStore.getState().rematchReady).toEqual([false, false]);
 
       useGameStore.setState({ rematchReady: [false, true] });
-      useGameStore.getState().hydrateGame(makeRoundOverState());
+      useGameStore.getState().hydrateGame(playRound(createInitialState('round-test', 0)).finished);
       expect(useGameStore.getState().rematchReady).toEqual([false, false]);
 
       useGameStore.setState({ rematchReady: [true, false] });
@@ -621,7 +604,7 @@ describe('gameStore', () => {
     });
 
     it('replays rematch-start across reconnects/resyncs until the guest is confirmed on the new match', () => {
-      const oldGameOver = makeGameOverState('old-match-seed', 0, 120);
+      const oldGameOver = playMatch('old-match-seed4');
       useGameStore.setState({
         gameState: structuredClone(oldGameOver),
         isHost: true,
@@ -633,10 +616,10 @@ describe('gameStore', () => {
       useGameStore.getState().receiveRematchReady();
 
       const newMatch = useGameStore.getState().gameState!;
-      expect(newMatch.seed).not.toBe('old-match-seed');
+      expect(newMatch.seed).not.toBe('old-match-seed4');
       expect(newMatch.dealer).toBe(1);
       expect(useGameStore.getState().pendingRematchStart).toEqual({
-        previousSeed: 'old-match-seed',
+        previousSeed: 'old-match-seed4',
         seed: newMatch.seed,
         dealer: 1,
         options: DEFAULT_MATCH_OPTIONS,
@@ -733,7 +716,7 @@ describe('gameStore', () => {
         expect(state.isHost).toBe(false);
         expect(state.connectionStatus).toBe('connected');
         expect(state.gameState).not.toBeNull();
-        expect(state.hostGameSaved).toBe(false);
+        expect(state.hostSaveStatus).toBeNull();
         expect(mockedSend).not.toHaveBeenCalled();
 
         // Human or bot action in bot mode sends no peer messages and keeps saved P2P game untouched.
